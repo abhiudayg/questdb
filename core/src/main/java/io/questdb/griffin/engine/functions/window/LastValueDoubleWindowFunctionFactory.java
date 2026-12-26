@@ -836,6 +836,7 @@ public class LastValueDoubleWindowFunctionFactory extends AbstractWindowFunction
         private final boolean frameIncludesCurrentValue;
         private final boolean frameLoBounded;
         private final int frameSize;
+        private final int maxLastValueAge;
         private final ArrayColumnTypes keyColumnTypes;
         private final boolean liveView;
         private final ArrayColumnTypes mapValueTypes;
@@ -865,6 +866,7 @@ public class LastValueDoubleWindowFunctionFactory extends AbstractWindowFunction
                 frameLoBounded = false;
             }
             this.frameIncludesCurrentValue = rowsHi == 0;
+            this.maxLastValueAge = frameIncludesCurrentValue ? frameSize : frameSize - 1;
             this.memory = memory;
             this.liveView = liveView;
             if (liveView) {
@@ -895,6 +897,7 @@ public class LastValueDoubleWindowFunctionFactory extends AbstractWindowFunction
 
             long loIdx;//current index of lo frame value ('oldest')
             long startOffset;
+            int lastValueAge = 0;
             double d = arg.getDouble(record);
 
             if (value.isNew()) {
@@ -913,25 +916,22 @@ public class LastValueDoubleWindowFunctionFactory extends AbstractWindowFunction
                 }
             } else {
                 this.lastValue = value.getDouble(0);
-                loIdx = value.getLong(1);
+                final long position = value.getLong(1);
+                loIdx = Numbers.decodeLowInt(position);
+                lastValueAge = Numbers.decodeHighInt(position);
                 startOffset = value.getLong(2);
                 if (Numbers.isFinite(d) && frameIncludesCurrentValue) {
                     this.lastValue = d;
+                    lastValueAge = 0;
                 } else if (frameLoBounded) {
-                    long idx = wrapRingIndex(loIdx + frameSize - 1, bufferSize);
-                    double last = memory.getDouble(startOffset + idx * Double.BYTES);
-                    if (Numbers.isFinite(last)) {
-                        this.lastValue = last;
-                    } else if (!Numbers.isFinite(this.lastValue)) {
-                        for (int i = frameSize - 2; 0 <= i; i--) {
-                            idx = prevRingIndex(idx, bufferSize);
-                            double v = memory.getDouble(startOffset + idx * Double.BYTES);
-                            if (Numbers.isFinite(v)) {
-                                this.lastValue = v;
-                                break;
-                            }
+                    lastValueAge++;
+                    if (!frameIncludesCurrentValue) {
+                        double last = memory.getDouble(startOffset + wrapRingIndex(loIdx + frameSize - 1, bufferSize) * Double.BYTES);
+                        if (Numbers.isFinite(last)) {
+                            this.lastValue = last;
+                            lastValueAge = 0;
                         }
-                    } // else keep lastValue
+                    }
                 } else {
                     double last = memory.getDouble(startOffset + loIdx * Double.BYTES);
                     if (Numbers.isFinite(last)) {
@@ -944,11 +944,12 @@ public class LastValueDoubleWindowFunctionFactory extends AbstractWindowFunction
 
             double nextLastValue = this.lastValue;
             // set lastValue as invalid
-            if (frameLoBounded && memory.getDouble(startOffset + loIdx * Double.BYTES) == this.lastValue) {
+            if (frameLoBounded && lastValueAge >= maxLastValueAge) {
                 nextLastValue = Double.NaN;
+                lastValueAge = 0;
             }
             value.putDouble(0, nextLastValue);
-            value.putLong(1, advanceRingIndex(loIdx, bufferSize));
+            value.putLong(1, Numbers.encodeLowHighInts((int) advanceRingIndex(loIdx, bufferSize), lastValueAge));
             value.putLong(2, startOffset);//not necessary because it doesn't change
             memory.putDouble(startOffset + loIdx * Double.BYTES, d);
         }
@@ -1060,6 +1061,19 @@ public class LastValueDoubleWindowFunctionFactory extends AbstractWindowFunction
             if (tombstoneValueIndex >= 0) {
                 value.putByte(tombstoneValueIndex, (byte) 0);
             }
+            assert frameLoBounded;
+            double restoredValue = Double.NaN;
+            int restoredAge = 0;
+            for (int age = 0; age < maxLastValueAge; age++) {
+                final double v = memory.getDouble(newStartOffset + (loIdx + maxLastValueAge - 1 - age) % bufferSize * Double.BYTES);
+                if (Numbers.isFinite(v)) {
+                    restoredValue = v;
+                    restoredAge = age;
+                    break;
+                }
+            }
+            value.putDouble(0, restoredValue);
+            value.putLong(1, Numbers.encodeLowHighInts((int) loIdx, restoredAge));
             return offset;
         }
 
@@ -1077,7 +1091,7 @@ public class LastValueDoubleWindowFunctionFactory extends AbstractWindowFunction
         @Override
         public void freezeCheckpointState(LiveViewStatePageWriter sink, MapValue value) {
             sink.putDouble(value.getDouble(0));
-            sink.putLong(value.getLong(1));
+            sink.putLong(Numbers.decodeLowInt(value.getLong(1)));
             final long startOffset = value.getLong(2);
             for (int i = 0; i < bufferSize; i++) {
                 sink.putDouble(memory.getDouble(startOffset + (long) i * Double.BYTES));
@@ -1218,6 +1232,8 @@ public class LastValueDoubleWindowFunctionFactory extends AbstractWindowFunction
         private final boolean frameIncludesCurrentValue;
         private final boolean frameLoBounded;
         private final int frameSize;
+        private final int maxLastValueAge;
+        private int lastValueAge;
         private double cacheValue = Double.NaN;
         private double lastValue = Double.NaN;
         private int loIdx = 0;
@@ -1236,6 +1252,7 @@ public class LastValueDoubleWindowFunctionFactory extends AbstractWindowFunction
                 frameLoBounded = false;
             }
             frameIncludesCurrentValue = rowsHi == 0;
+            this.maxLastValueAge = frameIncludesCurrentValue ? frameSize : frameSize - 1;
             this.buffer = memory;
         }
 
@@ -1251,21 +1268,16 @@ public class LastValueDoubleWindowFunctionFactory extends AbstractWindowFunction
             this.lastValue = this.cacheValue;
             if (Numbers.isFinite(d) && frameIncludesCurrentValue) {
                 this.lastValue = d;
+                lastValueAge = 0;
             } else if (frameLoBounded) {
-                long idx = wrapRingIndex((long) loIdx + frameSize - 1, bufferSize);
-                double last = buffer.getDouble(idx * Double.BYTES);
-                if (Numbers.isFinite(last)) {
-                    this.lastValue = last;
-                } else if (!Numbers.isFinite(this.lastValue)) {
-                    for (int i = frameSize - 2; 0 <= i; i--) {
-                        idx = prevRingIndex(idx, bufferSize);
-                        double v = buffer.getDouble(idx * Double.BYTES);
-                        if (Numbers.isFinite(v)) {
-                            this.lastValue = v;
-                            break;
-                        }
+                lastValueAge++;
+                if (!frameIncludesCurrentValue) {
+                    double last = buffer.getDouble(wrapRingIndex((long) loIdx + frameSize - 1, bufferSize) * Double.BYTES);
+                    if (Numbers.isFinite(last)) {
+                        this.lastValue = last;
+                        lastValueAge = 0;
                     }
-                } // else keep lastValue
+                }
             } else {
                 double last = buffer.getDouble((long) loIdx * Double.BYTES);
                 if (Numbers.isFinite(last)) {
@@ -1277,8 +1289,9 @@ public class LastValueDoubleWindowFunctionFactory extends AbstractWindowFunction
 
             this.cacheValue = this.lastValue;
             // set lastValue as invalid
-            if (frameLoBounded && buffer.getDouble((long) loIdx * Double.BYTES) == this.lastValue) {
+            if (frameLoBounded && lastValueAge >= maxLastValueAge) {
                 this.cacheValue = Double.NaN;
+                lastValueAge = 0;
             }
             buffer.putDouble((long) loIdx * Double.BYTES, d);
             loIdx = advanceRingIndex(loIdx, bufferSize);

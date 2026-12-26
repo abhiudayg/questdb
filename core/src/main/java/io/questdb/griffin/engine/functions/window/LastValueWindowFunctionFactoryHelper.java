@@ -1221,6 +1221,7 @@ public class LastValueWindowFunctionFactoryHelper {
         private final boolean frameIncludesCurrentValue;
         private final boolean frameLoBounded;
         private final int frameSize;
+        private final int maxLastValueAge;
         private final ArrayColumnTypes keyColumnTypes;
         private final boolean liveView;
         private final ArrayColumnTypes mapValueTypes;
@@ -1267,6 +1268,7 @@ public class LastValueWindowFunctionFactoryHelper {
                 frameLoBounded = false;
             }
             this.frameIncludesCurrentValue = rowsHi == 0;
+            this.maxLastValueAge = frameIncludesCurrentValue ? frameSize : frameSize - 1;
             this.memory = memory;
             this.liveView = liveView;
             if (liveView) {
@@ -1319,6 +1321,7 @@ public class LastValueWindowFunctionFactoryHelper {
 
             long loIdx;//current index of lo frame value ('oldest')
             long startOffset;
+            int lastValueAge = 0;
             long d = readArgValue(record);
 
             if (value.isNew()) {
@@ -1337,25 +1340,22 @@ public class LastValueWindowFunctionFactoryHelper {
                 }
             } else {
                 this.lastValue = value.getTimestamp(0);
-                loIdx = value.getLong(1);
+                final long position = value.getLong(1);
+                loIdx = Numbers.decodeLowInt(position);
+                lastValueAge = Numbers.decodeHighInt(position);
                 startOffset = value.getLong(2);
                 if (d != Numbers.LONG_NULL && frameIncludesCurrentValue) {
                     this.lastValue = d;
+                    lastValueAge = 0;
                 } else if (frameLoBounded) {
-                    long idx = wrapRingIndex(loIdx + frameSize - 1, bufferSize);
-                    long last = memory.getLong(startOffset + idx * Long.BYTES);
-                    if (last != Numbers.LONG_NULL) {
-                        this.lastValue = last;
-                    } else if (this.lastValue == Numbers.LONG_NULL) {
-                        for (int i = frameSize - 2; 0 <= i; i--) {
-                            idx = prevRingIndex(idx, bufferSize);
-                            long v = memory.getLong(startOffset + idx * Long.BYTES);
-                            if (v != Numbers.LONG_NULL) {
-                                this.lastValue = v;
-                                break;
-                            }
+                    lastValueAge++;
+                    if (!frameIncludesCurrentValue) {
+                        long last = memory.getLong(startOffset + wrapRingIndex(loIdx + frameSize - 1, bufferSize) * Long.BYTES);
+                        if (last != Numbers.LONG_NULL) {
+                            this.lastValue = last;
+                            lastValueAge = 0;
                         }
-                    } // else keep lastValue
+                    }
                 } else {
                     long last = memory.getLong(startOffset + loIdx * Long.BYTES);
                     if (last != Numbers.LONG_NULL) {
@@ -1368,11 +1368,12 @@ public class LastValueWindowFunctionFactoryHelper {
 
             long nextLastValue = this.lastValue;
             // set lastValue as invalid
-            if (frameLoBounded && memory.getLong(startOffset + loIdx * Long.BYTES) == this.lastValue) {
+            if (frameLoBounded && lastValueAge >= maxLastValueAge) {
                 nextLastValue = Numbers.LONG_NULL;
+                lastValueAge = 0;
             }
             value.putTimestamp(0, nextLastValue);
-            value.putLong(1, advanceRingIndex(loIdx, bufferSize));
+            value.putLong(1, Numbers.encodeLowHighInts((int) advanceRingIndex(loIdx, bufferSize), lastValueAge));
             value.putLong(2, startOffset);//not necessary because it doesn't change
             memory.putLong(startOffset + loIdx * Long.BYTES, d);
         }
@@ -1511,6 +1512,19 @@ public class LastValueWindowFunctionFactoryHelper {
             if (tombstoneValueIndex >= 0) {
                 value.putByte(tombstoneValueIndex, (byte) 0);
             }
+            assert frameLoBounded;
+            long restoredValue = Numbers.LONG_NULL;
+            int restoredAge = 0;
+            for (int age = 0; age < maxLastValueAge; age++) {
+                final long v = memory.getLong(newStartOffset + (loIdx + maxLastValueAge - 1 - age) % bufferSize * Long.BYTES);
+                if (v != Numbers.LONG_NULL) {
+                    restoredValue = v;
+                    restoredAge = age;
+                    break;
+                }
+            }
+            value.putTimestamp(0, restoredValue);
+            value.putLong(1, Numbers.encodeLowHighInts((int) loIdx, restoredAge));
             return offset;
         }
 
@@ -1528,7 +1542,7 @@ public class LastValueWindowFunctionFactoryHelper {
         @Override
         public void freezeCheckpointState(LiveViewStatePageWriter sink, MapValue value) {
             sink.putLong(value.getTimestamp(0));
-            sink.putLong(value.getLong(1));
+            sink.putLong(Numbers.decodeLowInt(value.getLong(1)));
             final long startOffset = value.getLong(2);
             for (int i = 0; i < bufferSize; i++) {
                 sink.putLong(memory.getLong(startOffset + (long) i * Long.BYTES));
@@ -1722,6 +1736,8 @@ public class LastValueWindowFunctionFactoryHelper {
         private final boolean frameIncludesCurrentValue;
         private final boolean frameLoBounded;
         private final int frameSize;
+        private final int maxLastValueAge;
+        private int lastValueAge;
         private long cacheValue = Numbers.LONG_NULL;
         protected long lastValue = Numbers.LONG_NULL;
         private int loIdx = 0;
@@ -1759,6 +1775,7 @@ public class LastValueWindowFunctionFactoryHelper {
                 frameLoBounded = false;
             }
             frameIncludesCurrentValue = rowsHi == 0;
+            this.maxLastValueAge = frameIncludesCurrentValue ? frameSize : frameSize - 1;
             this.buffer = memory;
         }
 
@@ -1806,21 +1823,16 @@ public class LastValueWindowFunctionFactoryHelper {
             this.lastValue = this.cacheValue;
             if (d != Numbers.LONG_NULL && frameIncludesCurrentValue) {
                 this.lastValue = d;
+                lastValueAge = 0;
             } else if (frameLoBounded) {
-                long idx = wrapRingIndex((long) loIdx + frameSize - 1, bufferSize);
-                long last = buffer.getLong(idx * Long.BYTES);
-                if (last != Numbers.LONG_NULL) {
-                    this.lastValue = last;
-                } else if (this.lastValue == Numbers.LONG_NULL) {
-                    for (int i = frameSize - 2; 0 <= i; i--) {
-                        idx = prevRingIndex(idx, bufferSize);
-                        long v = buffer.getLong(idx * Long.BYTES);
-                        if (v != Numbers.LONG_NULL) {
-                            this.lastValue = v;
-                            break;
-                        }
+                lastValueAge++;
+                if (!frameIncludesCurrentValue) {
+                    long last = buffer.getLong(wrapRingIndex((long) loIdx + frameSize - 1, bufferSize) * Long.BYTES);
+                    if (last != Numbers.LONG_NULL) {
+                        this.lastValue = last;
+                        lastValueAge = 0;
                     }
-                } // else keep lastValue
+                }
             } else {
                 long last = buffer.getLong((long) loIdx * Long.BYTES);
                 if (last != Numbers.LONG_NULL) {
@@ -1832,8 +1844,9 @@ public class LastValueWindowFunctionFactoryHelper {
 
             this.cacheValue = this.lastValue;
             // set lastValue as invalid
-            if (frameLoBounded && buffer.getLong((long) loIdx * Long.BYTES) == this.lastValue) {
+            if (frameLoBounded && lastValueAge >= maxLastValueAge) {
                 this.cacheValue = Numbers.LONG_NULL;
+                lastValueAge = 0;
             }
             buffer.putLong((long) loIdx * Long.BYTES, d);
             loIdx = advanceRingIndex(loIdx, bufferSize);

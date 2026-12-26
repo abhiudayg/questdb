@@ -96,6 +96,49 @@ public class LiveViewCheckpointRowsWholeStateTest extends AbstractLiveViewTest {
     }
 
     @Test
+    public void testLastValueIgnoreNullsSurvivesRestartAndRepair() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL, x DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final String[] args = {"x", "x::LONG", "x::LONG::TIMESTAMP", "x::LONG::DATE", "x::DECIMAL(2,0)",
+                    "x::DECIMAL(4,0)", "x::DECIMAL(9,0)", "x::DECIMAL(18,0)", "x::DECIMAL(38,0)", "x::DECIMAL(76,0)"};
+            final String[] frames = {"3 PRECEDING AND CURRENT ROW", "6 PRECEDING AND 2 PRECEDING"};
+            for (int i = 0; i < args.length; i++) {
+                for (int j = 0; j < frames.length; j++) {
+                    execute("CREATE LIVE VIEW lv_" + i + "_" + j + " FLUSH EVERY 100ms START FROM NOW AS SELECT ts, sym, "
+                            + "last_value(" + args[i] + ") IGNORE NULLS OVER (PARTITION BY sym ORDER BY ts ROWS BETWEEN "
+                            + frames[j] + ") AS v FROM base");
+                }
+            }
+            for (int restart = 0; restart < 6; restart++) {
+                if (restart > 0) {
+                    restartCycle();
+                }
+                try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                    for (int i = 0; i < 3; i++) {
+                        final int second = restart * 3 + i;
+                        setCurrentMicros(currentMicros + CLOCK_ADVANCE_MICROS);
+                        final String value = second % 7 == 1 ? Integer.toString(second % 3 + 1) : "null";
+                        execute("INSERT INTO base VALUES ('" + timestamp(second) + "', 'a', " + value + ")");
+                        drainWalQueue();
+                        drainJob(job);
+                        drainWalQueue();
+                    }
+                    if (restart == 5) {
+                        commitOutOfOrderHalfSecond(job, 9, 2);
+                    }
+                    driveRefreshToQuiescence(job);
+                    for (int i = 0; i < args.length; i++) {
+                        for (int j = 0; j < frames.length; j++) {
+                            assertViewMatchesRecompute("lv_" + i + "_" + j, "last_value(" + args[i] + ") IGNORE NULLS",
+                                    "PARTITION BY sym ORDER BY ts ROWS BETWEEN " + frames[j]);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testRowsFramedFunctionsKeepWholeStateImage() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL, x DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");

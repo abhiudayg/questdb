@@ -2028,6 +2028,7 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
         private final boolean frameIncludesCurrentValue;
         private final boolean frameLoBounded;
         private final int frameSize;
+        private final int maxLastValueAge;
         private final ArrayColumnTypes keyColumnTypes;
         private final Decimal128 last = new Decimal128();
         private final Decimal128 lastValue = new Decimal128();
@@ -2062,6 +2063,7 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                 frameLoBounded = false;
             }
             this.frameIncludesCurrentValue = rowsHi == 0;
+            this.maxLastValueAge = frameIncludesCurrentValue ? frameSize : frameSize - 1;
             this.memory = memory;
             this.type = type;
             lastValue.ofRawNull();
@@ -2100,6 +2102,7 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
 
             long loIdx;
             long startOffset;
+            int lastValueAge = 0;
             arg.getDecimal128(record, scratch);
 
             if (value.isNew()) {
@@ -2119,23 +2122,20 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                 }
             } else {
                 value.getDecimal128(0, lastValue);
-                loIdx = value.getLong(1);
+                final long position = value.getLong(1);
+                loIdx = Numbers.decodeLowInt(position);
+                lastValueAge = Numbers.decodeHighInt(position);
                 startOffset = value.getLong(2);
                 if (!scratch.isNull() && frameIncludesCurrentValue) {
                     lastValue.copyFrom(scratch);
+                    lastValueAge = 0;
                 } else if (frameLoBounded) {
-                    memory.getDecimal128(startOffset + wrapRingIndex(loIdx + frameSize - 1, bufferSize) * Decimal128.BYTES, last);
-                    if (!last.isNull()) {
-                        lastValue.copyFrom(last);
-                    } else if (lastValue.isNull() && frameSize >= 2) {
-                        long idx = wrapRingIndex(loIdx + frameSize - 2, bufferSize);
-                        for (int i = frameSize - 2; 0 <= i; i--) {
-                            memory.getDecimal128(startOffset + idx * Decimal128.BYTES, last);
-                            if (!last.isNull()) {
-                                lastValue.copyFrom(last);
-                                break;
-                            }
-                            idx = prevRingIndex(idx, bufferSize);
+                    lastValueAge++;
+                    if (!frameIncludesCurrentValue) {
+                        memory.getDecimal128(startOffset + wrapRingIndex(loIdx + frameSize - 1, bufferSize) * Decimal128.BYTES, last);
+                        if (!last.isNull()) {
+                            lastValue.copyFrom(last);
+                            lastValueAge = 0;
                         }
                     }
                 } else {
@@ -2149,14 +2149,12 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
             }
 
             cacheValue.copyFrom(lastValue);
-            if (frameLoBounded) {
-                memory.getDecimal128(startOffset + loIdx * Decimal128.BYTES, slotValue);
-                if (!slotValue.isNull() && slotValue.getHigh() == lastValue.getHigh() && slotValue.getLow() == lastValue.getLow()) {
-                    cacheValue.ofRawNull();
-                }
+            if (frameLoBounded && lastValueAge >= maxLastValueAge) {
+                cacheValue.ofRawNull();
+                lastValueAge = 0;
             }
             value.putDecimal128(0, cacheValue);
-            value.putLong(1, advanceRingIndex(loIdx, bufferSize));
+            value.putLong(1, Numbers.encodeLowHighInts((int) advanceRingIndex(loIdx, bufferSize), lastValueAge));
             value.putLong(2, startOffset);
             memory.putDecimal128(startOffset + loIdx * Decimal128.BYTES, scratch.getHigh(), scratch.getLow());
         }
@@ -2268,6 +2266,18 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
             if (tombstoneValueIndex >= 0) {
                 value.putByte(tombstoneValueIndex, (byte) 0);
             }
+            assert frameLoBounded;
+            scratch.ofRawNull();
+            int restoredAge = 0;
+            for (int age = 0; age < maxLastValueAge; age++) {
+                memory.getDecimal128(newStartOffset + (loIdx + maxLastValueAge - 1 - age) % bufferSize * Decimal128.BYTES, scratch);
+                if (!scratch.isNull()) {
+                    restoredAge = age;
+                    break;
+                }
+            }
+            value.putDecimal128(0, scratch);
+            value.putLong(1, Numbers.encodeLowHighInts((int) loIdx, restoredAge));
             return offset;
         }
 
@@ -2286,7 +2296,7 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
         public void freezeCheckpointState(LiveViewStatePageWriter sink, MapValue value) {
             value.getDecimal128(0, scratch);
             sink.putDecimal128(scratch.getHigh(), scratch.getLow());
-            sink.putLong(value.getLong(1));
+            sink.putLong(Numbers.decodeLowInt(value.getLong(1)));
             final long startOffset = value.getLong(2);
             for (int i = 0; i < bufferSize; i++) {
                 memory.getDecimal128(startOffset + (long) i * Decimal128.BYTES, scratch);
@@ -2415,6 +2425,8 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
         private final boolean frameIncludesCurrentValue;
         private final boolean frameLoBounded;
         private final int frameSize;
+        private final int maxLastValueAge;
+        private int lastValueAge;
         private final Decimal128 lastValue = new Decimal128();
         private final Decimal128 nullScratch = new Decimal128();
         private final Decimal128 scratch = new Decimal128();
@@ -2435,6 +2447,7 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                 frameLoBounded = false;
             }
             frameIncludesCurrentValue = rowsHi == 0;
+            this.maxLastValueAge = frameIncludesCurrentValue ? frameSize : frameSize - 1;
             this.buffer = memory;
             this.type = type;
             cacheValue.ofRawNull();
@@ -2453,19 +2466,14 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
             lastValue.copyFrom(cacheValue);
             if (!scratch.isNull() && frameIncludesCurrentValue) {
                 lastValue.copyFrom(scratch);
+                lastValueAge = 0;
             } else if (frameLoBounded) {
-                buffer.getDecimal128(wrapRingIndex((long) loIdx + frameSize - 1, bufferSize) * Decimal128.BYTES, slotValue);
-                if (!slotValue.isNull()) {
-                    lastValue.copyFrom(slotValue);
-                } else if (lastValue.isNull() && frameSize >= 2) {
-                    long idx = wrapRingIndex((long) loIdx + frameSize - 2, bufferSize);
-                    for (int i = frameSize - 2; 0 <= i; i--) {
-                        buffer.getDecimal128(idx * Decimal128.BYTES, slotValue);
-                        if (!slotValue.isNull()) {
-                            lastValue.copyFrom(slotValue);
-                            break;
-                        }
-                        idx = prevRingIndex(idx, bufferSize);
+                lastValueAge++;
+                if (!frameIncludesCurrentValue) {
+                    buffer.getDecimal128(wrapRingIndex((long) loIdx + frameSize - 1, bufferSize) * Decimal128.BYTES, slotValue);
+                    if (!slotValue.isNull()) {
+                        lastValue.copyFrom(slotValue);
+                        lastValueAge = 0;
                     }
                 }
             } else {
@@ -2478,11 +2486,9 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
             }
 
             cacheValue.copyFrom(lastValue);
-            if (frameLoBounded) {
-                buffer.getDecimal128((long) loIdx * Decimal128.BYTES, slotValue);
-                if (!slotValue.isNull() && slotValue.getHigh() == lastValue.getHigh() && slotValue.getLow() == lastValue.getLow()) {
-                    cacheValue.ofRawNull();
-                }
+            if (frameLoBounded && lastValueAge >= maxLastValueAge) {
+                cacheValue.ofRawNull();
+                lastValueAge = 0;
             }
             buffer.putDecimal128((long) loIdx * Decimal128.BYTES, scratch.getHigh(), scratch.getLow());
             loIdx = advanceRingIndex(loIdx, bufferSize);
@@ -4320,6 +4326,7 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
         private final boolean frameIncludesCurrentValue;
         private final boolean frameLoBounded;
         private final int frameSize;
+        private final int maxLastValueAge;
         private final ArrayColumnTypes keyColumnTypes;
         private final boolean liveView;
         private final ArrayColumnTypes mapValueTypes;
@@ -4350,6 +4357,7 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                 frameLoBounded = false;
             }
             this.frameIncludesCurrentValue = rowsHi == 0;
+            this.maxLastValueAge = frameIncludesCurrentValue ? frameSize : frameSize - 1;
             this.memory = memory;
             this.type = type;
             this.liveView = liveView;
@@ -4387,6 +4395,7 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
 
             long loIdx;
             long startOffset;
+            int lastValueAge = 0;
             short s = arg.getDecimal16(record);
 
             if (value.isNew()) {
@@ -4405,23 +4414,20 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                 }
             } else {
                 lastValue = (short) value.getLong(0);
-                loIdx = value.getLong(1);
+                final long position = value.getLong(1);
+                loIdx = Numbers.decodeLowInt(position);
+                lastValueAge = Numbers.decodeHighInt(position);
                 startOffset = value.getLong(2);
                 if (s != Decimals.DECIMAL16_NULL && frameIncludesCurrentValue) {
                     lastValue = s;
+                    lastValueAge = 0;
                 } else if (frameLoBounded) {
-                    short last = memory.getShort(startOffset + wrapRingIndex(loIdx + frameSize - 1, bufferSize) * Short.BYTES);
-                    if (last != Decimals.DECIMAL16_NULL) {
-                        lastValue = last;
-                    } else if (lastValue == Decimals.DECIMAL16_NULL && frameSize >= 2) {
-                        long idx = wrapRingIndex(loIdx + frameSize - 2, bufferSize);
-                        for (int i = frameSize - 2; 0 <= i; i--) {
-                            short v = memory.getShort(startOffset + idx * Short.BYTES);
-                            if (v != Decimals.DECIMAL16_NULL) {
-                                lastValue = v;
-                                break;
-                            }
-                            idx = prevRingIndex(idx, bufferSize);
+                    lastValueAge++;
+                    if (!frameIncludesCurrentValue) {
+                        short last = memory.getShort(startOffset + wrapRingIndex(loIdx + frameSize - 1, bufferSize) * Short.BYTES);
+                        if (last != Decimals.DECIMAL16_NULL) {
+                            lastValue = last;
+                            lastValueAge = 0;
                         }
                     }
                 } else {
@@ -4435,11 +4441,12 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
             }
 
             short nextLastValue = lastValue;
-            if (frameLoBounded && memory.getShort(startOffset + loIdx * Short.BYTES) == lastValue) {
+            if (frameLoBounded && lastValueAge >= maxLastValueAge) {
                 nextLastValue = Decimals.DECIMAL16_NULL;
+                lastValueAge = 0;
             }
             value.putLong(0, nextLastValue);
-            value.putLong(1, advanceRingIndex(loIdx, bufferSize));
+            value.putLong(1, Numbers.encodeLowHighInts((int) advanceRingIndex(loIdx, bufferSize), lastValueAge));
             value.putLong(2, startOffset);
             memory.putShort(startOffset + loIdx * Short.BYTES, s);
         }
@@ -4547,6 +4554,19 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
             if (tombstoneValueIndex >= 0) {
                 value.putByte(tombstoneValueIndex, (byte) 0);
             }
+            assert frameLoBounded;
+            short restoredValue = Decimals.DECIMAL16_NULL;
+            int restoredAge = 0;
+            for (int age = 0; age < maxLastValueAge; age++) {
+                final short v = memory.getShort(newStartOffset + (loIdx + maxLastValueAge - 1 - age) % bufferSize * Short.BYTES);
+                if (v != Decimals.DECIMAL16_NULL) {
+                    restoredValue = v;
+                    restoredAge = age;
+                    break;
+                }
+            }
+            value.putLong(0, restoredValue);
+            value.putLong(1, Numbers.encodeLowHighInts((int) loIdx, restoredAge));
             return offset;
         }
 
@@ -4564,7 +4584,7 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
         @Override
         public void freezeCheckpointState(LiveViewStatePageWriter sink, MapValue value) {
             sink.putLong(value.getLong(0));
-            sink.putLong(value.getLong(1));
+            sink.putLong(Numbers.decodeLowInt(value.getLong(1)));
             final long startOffset = value.getLong(2);
             for (int i = 0; i < bufferSize; i++) {
                 sink.putShort(memory.getShort(startOffset + (long) i * Short.BYTES));
@@ -4691,6 +4711,8 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
         private final boolean frameIncludesCurrentValue;
         private final boolean frameLoBounded;
         private final int frameSize;
+        private final int maxLastValueAge;
+        private int lastValueAge;
         private final int type;
         private short cacheValue = Decimals.DECIMAL16_NULL;
         private short lastValue = Decimals.DECIMAL16_NULL;
@@ -4709,6 +4731,7 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                 frameLoBounded = false;
             }
             frameIncludesCurrentValue = rowsHi == 0;
+            this.maxLastValueAge = frameIncludesCurrentValue ? frameSize : frameSize - 1;
             this.buffer = memory;
             this.type = type;
         }
@@ -4725,19 +4748,14 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
             lastValue = cacheValue;
             if (s != Decimals.DECIMAL16_NULL && frameIncludesCurrentValue) {
                 lastValue = s;
+                lastValueAge = 0;
             } else if (frameLoBounded) {
-                short last = buffer.getShort(wrapRingIndex((long) loIdx + frameSize - 1, bufferSize) * Short.BYTES);
-                if (last != Decimals.DECIMAL16_NULL) {
-                    lastValue = last;
-                } else if (lastValue == Decimals.DECIMAL16_NULL && frameSize >= 2) {
-                    long idx = wrapRingIndex((long) loIdx + frameSize - 2, bufferSize);
-                    for (int i = frameSize - 2; 0 <= i; i--) {
-                        short v = buffer.getShort(idx * Short.BYTES);
-                        if (v != Decimals.DECIMAL16_NULL) {
-                            lastValue = v;
-                            break;
-                        }
-                        idx = prevRingIndex(idx, bufferSize);
+                lastValueAge++;
+                if (!frameIncludesCurrentValue) {
+                    short last = buffer.getShort(wrapRingIndex((long) loIdx + frameSize - 1, bufferSize) * Short.BYTES);
+                    if (last != Decimals.DECIMAL16_NULL) {
+                        lastValue = last;
+                        lastValueAge = 0;
                     }
                 }
             } else {
@@ -4750,8 +4768,9 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
             }
 
             cacheValue = lastValue;
-            if (frameLoBounded && buffer.getShort((long) loIdx * Short.BYTES) == lastValue) {
+            if (frameLoBounded && lastValueAge >= maxLastValueAge) {
                 cacheValue = Decimals.DECIMAL16_NULL;
+                lastValueAge = 0;
             }
             buffer.putShort((long) loIdx * Short.BYTES, s);
             loIdx = advanceRingIndex(loIdx, bufferSize);
@@ -6562,6 +6581,7 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
         private final boolean frameIncludesCurrentValue;
         private final boolean frameLoBounded;
         private final int frameSize;
+        private final int maxLastValueAge;
         private final ArrayColumnTypes keyColumnTypes;
         private final Decimal256 last = new Decimal256();
         private final Decimal256 lastValue = new Decimal256();
@@ -6596,6 +6616,7 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                 frameLoBounded = false;
             }
             this.frameIncludesCurrentValue = rowsHi == 0;
+            this.maxLastValueAge = frameIncludesCurrentValue ? frameSize : frameSize - 1;
             this.memory = memory;
             this.type = type;
             lastValue.ofRawNull();
@@ -6634,6 +6655,7 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
 
             long loIdx;
             long startOffset;
+            int lastValueAge = 0;
             arg.getDecimal256(record, scratch);
 
             if (value.isNew()) {
@@ -6653,23 +6675,20 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                 }
             } else {
                 value.getDecimal256(0, lastValue);
-                loIdx = value.getLong(2);
+                final long position = value.getLong(2);
+                loIdx = Numbers.decodeLowInt(position);
+                lastValueAge = Numbers.decodeHighInt(position);
                 startOffset = value.getLong(3);
                 if (!scratch.isNull() && frameIncludesCurrentValue) {
                     lastValue.copyRaw(scratch);
+                    lastValueAge = 0;
                 } else if (frameLoBounded) {
-                    memory.getDecimal256(startOffset + wrapRingIndex(loIdx + frameSize - 1, bufferSize) * Decimal256.BYTES, last);
-                    if (!last.isNull()) {
-                        lastValue.copyRaw(last);
-                    } else if (lastValue.isNull() && frameSize >= 2) {
-                        long idx = wrapRingIndex(loIdx + frameSize - 2, bufferSize);
-                        for (int i = frameSize - 2; 0 <= i; i--) {
-                            memory.getDecimal256(startOffset + idx * Decimal256.BYTES, last);
-                            if (!last.isNull()) {
-                                lastValue.copyRaw(last);
-                                break;
-                            }
-                            idx = prevRingIndex(idx, bufferSize);
+                    lastValueAge++;
+                    if (!frameIncludesCurrentValue) {
+                        memory.getDecimal256(startOffset + wrapRingIndex(loIdx + frameSize - 1, bufferSize) * Decimal256.BYTES, last);
+                        if (!last.isNull()) {
+                            lastValue.copyRaw(last);
+                            lastValueAge = 0;
                         }
                     }
                 } else {
@@ -6683,18 +6702,12 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
             }
 
             cacheValue.copyRaw(lastValue);
-            if (frameLoBounded) {
-                memory.getDecimal256(startOffset + loIdx * Decimal256.BYTES, slotValue);
-                if (!slotValue.isNull()
-                        && slotValue.getHh() == lastValue.getHh()
-                        && slotValue.getHl() == lastValue.getHl()
-                        && slotValue.getLh() == lastValue.getLh()
-                        && slotValue.getLl() == lastValue.getLl()) {
-                    cacheValue.ofRawNull();
-                }
+            if (frameLoBounded && lastValueAge >= maxLastValueAge) {
+                cacheValue.ofRawNull();
+                lastValueAge = 0;
             }
             value.putDecimal256(0, cacheValue);
-            value.putLong(2, advanceRingIndex(loIdx, bufferSize));
+            value.putLong(2, Numbers.encodeLowHighInts((int) advanceRingIndex(loIdx, bufferSize), lastValueAge));
             value.putLong(3, startOffset);
             memory.putDecimal256(startOffset + loIdx * Decimal256.BYTES, scratch.getHh(), scratch.getHl(), scratch.getLh(), scratch.getLl());
         }
@@ -6808,6 +6821,18 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
             if (tombstoneValueIndex >= 0) {
                 value.putByte(tombstoneValueIndex, (byte) 0);
             }
+            assert frameLoBounded;
+            scratch.ofRawNull();
+            int restoredAge = 0;
+            for (int age = 0; age < maxLastValueAge; age++) {
+                memory.getDecimal256(newStartOffset + (loIdx + maxLastValueAge - 1 - age) % bufferSize * Decimal256.BYTES, scratch);
+                if (!scratch.isNull()) {
+                    restoredAge = age;
+                    break;
+                }
+            }
+            value.putDecimal256(0, scratch);
+            value.putLong(2, Numbers.encodeLowHighInts((int) loIdx, restoredAge));
             return offset;
         }
 
@@ -6826,7 +6851,7 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
         public void freezeCheckpointState(LiveViewStatePageWriter sink, MapValue value) {
             value.getDecimal256(0, scratch);
             sink.putDecimal256(scratch.getHh(), scratch.getHl(), scratch.getLh(), scratch.getLl());
-            sink.putLong(value.getLong(2));
+            sink.putLong(Numbers.decodeLowInt(value.getLong(2)));
             final long startOffset = value.getLong(3);
             for (int i = 0; i < bufferSize; i++) {
                 memory.getDecimal256(startOffset + (long) i * Decimal256.BYTES, scratch);
@@ -6955,6 +6980,8 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
         private final boolean frameIncludesCurrentValue;
         private final boolean frameLoBounded;
         private final int frameSize;
+        private final int maxLastValueAge;
+        private int lastValueAge;
         private final Decimal256 lastValue = new Decimal256();
         private final Decimal256 nullScratch = new Decimal256();
         private final Decimal256 scratch = new Decimal256();
@@ -6975,6 +7002,7 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                 frameLoBounded = false;
             }
             frameIncludesCurrentValue = rowsHi == 0;
+            this.maxLastValueAge = frameIncludesCurrentValue ? frameSize : frameSize - 1;
             this.buffer = memory;
             this.type = type;
             cacheValue.ofRawNull();
@@ -6993,19 +7021,14 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
             lastValue.copyRaw(cacheValue);
             if (!scratch.isNull() && frameIncludesCurrentValue) {
                 lastValue.copyRaw(scratch);
+                lastValueAge = 0;
             } else if (frameLoBounded) {
-                buffer.getDecimal256(wrapRingIndex((long) loIdx + frameSize - 1, bufferSize) * Decimal256.BYTES, slotValue);
-                if (!slotValue.isNull()) {
-                    lastValue.copyRaw(slotValue);
-                } else if (lastValue.isNull() && frameSize >= 2) {
-                    long idx = wrapRingIndex((long) loIdx + frameSize - 2, bufferSize);
-                    for (int i = frameSize - 2; 0 <= i; i--) {
-                        buffer.getDecimal256(idx * Decimal256.BYTES, slotValue);
-                        if (!slotValue.isNull()) {
-                            lastValue.copyRaw(slotValue);
-                            break;
-                        }
-                        idx = prevRingIndex(idx, bufferSize);
+                lastValueAge++;
+                if (!frameIncludesCurrentValue) {
+                    buffer.getDecimal256(wrapRingIndex((long) loIdx + frameSize - 1, bufferSize) * Decimal256.BYTES, slotValue);
+                    if (!slotValue.isNull()) {
+                        lastValue.copyRaw(slotValue);
+                        lastValueAge = 0;
                     }
                 }
             } else {
@@ -7018,15 +7041,9 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
             }
 
             cacheValue.copyRaw(lastValue);
-            if (frameLoBounded) {
-                buffer.getDecimal256((long) loIdx * Decimal256.BYTES, slotValue);
-                if (!slotValue.isNull()
-                        && slotValue.getHh() == lastValue.getHh()
-                        && slotValue.getHl() == lastValue.getHl()
-                        && slotValue.getLh() == lastValue.getLh()
-                        && slotValue.getLl() == lastValue.getLl()) {
-                    cacheValue.ofRawNull();
-                }
+            if (frameLoBounded && lastValueAge >= maxLastValueAge) {
+                cacheValue.ofRawNull();
+                lastValueAge = 0;
             }
             buffer.putDecimal256((long) loIdx * Decimal256.BYTES, scratch.getHh(), scratch.getHl(), scratch.getLh(), scratch.getLl());
             loIdx = advanceRingIndex(loIdx, bufferSize);
@@ -8888,6 +8905,7 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
         private final boolean frameIncludesCurrentValue;
         private final boolean frameLoBounded;
         private final int frameSize;
+        private final int maxLastValueAge;
         private final ArrayColumnTypes keyColumnTypes;
         private final boolean liveView;
         private final ArrayColumnTypes mapValueTypes;
@@ -8918,6 +8936,7 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                 frameLoBounded = false;
             }
             this.frameIncludesCurrentValue = rowsHi == 0;
+            this.maxLastValueAge = frameIncludesCurrentValue ? frameSize : frameSize - 1;
             this.memory = memory;
             this.type = type;
             this.liveView = liveView;
@@ -8955,6 +8974,7 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
 
             long loIdx;
             long startOffset;
+            int lastValueAge = 0;
             int i = arg.getDecimal32(record);
 
             if (value.isNew()) {
@@ -8973,23 +8993,20 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                 }
             } else {
                 lastValue = (int) value.getLong(0);
-                loIdx = value.getLong(1);
+                final long position = value.getLong(1);
+                loIdx = Numbers.decodeLowInt(position);
+                lastValueAge = Numbers.decodeHighInt(position);
                 startOffset = value.getLong(2);
                 if (i != Decimals.DECIMAL32_NULL && frameIncludesCurrentValue) {
                     lastValue = i;
+                    lastValueAge = 0;
                 } else if (frameLoBounded) {
-                    int last = memory.getInt(startOffset + wrapRingIndex(loIdx + frameSize - 1, bufferSize) * Integer.BYTES);
-                    if (last != Decimals.DECIMAL32_NULL) {
-                        lastValue = last;
-                    } else if (lastValue == Decimals.DECIMAL32_NULL && frameSize >= 2) {
-                        long idx = wrapRingIndex(loIdx + frameSize - 2, bufferSize);
-                        for (int j = frameSize - 2; 0 <= j; j--) {
-                            int v = memory.getInt(startOffset + idx * Integer.BYTES);
-                            if (v != Decimals.DECIMAL32_NULL) {
-                                lastValue = v;
-                                break;
-                            }
-                            idx = prevRingIndex(idx, bufferSize);
+                    lastValueAge++;
+                    if (!frameIncludesCurrentValue) {
+                        int last = memory.getInt(startOffset + wrapRingIndex(loIdx + frameSize - 1, bufferSize) * Integer.BYTES);
+                        if (last != Decimals.DECIMAL32_NULL) {
+                            lastValue = last;
+                            lastValueAge = 0;
                         }
                     }
                 } else {
@@ -9003,11 +9020,12 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
             }
 
             int nextLastValue = lastValue;
-            if (frameLoBounded && memory.getInt(startOffset + loIdx * Integer.BYTES) == lastValue) {
+            if (frameLoBounded && lastValueAge >= maxLastValueAge) {
                 nextLastValue = Decimals.DECIMAL32_NULL;
+                lastValueAge = 0;
             }
             value.putLong(0, nextLastValue);
-            value.putLong(1, advanceRingIndex(loIdx, bufferSize));
+            value.putLong(1, Numbers.encodeLowHighInts((int) advanceRingIndex(loIdx, bufferSize), lastValueAge));
             value.putLong(2, startOffset);
             memory.putInt(startOffset + loIdx * Integer.BYTES, i);
         }
@@ -9115,6 +9133,19 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
             if (tombstoneValueIndex >= 0) {
                 value.putByte(tombstoneValueIndex, (byte) 0);
             }
+            assert frameLoBounded;
+            int restoredValue = Decimals.DECIMAL32_NULL;
+            int restoredAge = 0;
+            for (int age = 0; age < maxLastValueAge; age++) {
+                final int v = memory.getInt(newStartOffset + (loIdx + maxLastValueAge - 1 - age) % bufferSize * Integer.BYTES);
+                if (v != Decimals.DECIMAL32_NULL) {
+                    restoredValue = v;
+                    restoredAge = age;
+                    break;
+                }
+            }
+            value.putLong(0, restoredValue);
+            value.putLong(1, Numbers.encodeLowHighInts((int) loIdx, restoredAge));
             return offset;
         }
 
@@ -9132,7 +9163,7 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
         @Override
         public void freezeCheckpointState(LiveViewStatePageWriter sink, MapValue value) {
             sink.putLong(value.getLong(0));
-            sink.putLong(value.getLong(1));
+            sink.putLong(Numbers.decodeLowInt(value.getLong(1)));
             final long startOffset = value.getLong(2);
             for (int j = 0; j < bufferSize; j++) {
                 sink.putInt(memory.getInt(startOffset + (long) j * Integer.BYTES));
@@ -9259,6 +9290,8 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
         private final boolean frameIncludesCurrentValue;
         private final boolean frameLoBounded;
         private final int frameSize;
+        private final int maxLastValueAge;
+        private int lastValueAge;
         private final int type;
         private int cacheValue = Decimals.DECIMAL32_NULL;
         private int lastValue = Decimals.DECIMAL32_NULL;
@@ -9277,6 +9310,7 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                 frameLoBounded = false;
             }
             frameIncludesCurrentValue = rowsHi == 0;
+            this.maxLastValueAge = frameIncludesCurrentValue ? frameSize : frameSize - 1;
             this.buffer = memory;
             this.type = type;
         }
@@ -9293,19 +9327,14 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
             lastValue = cacheValue;
             if (i != Decimals.DECIMAL32_NULL && frameIncludesCurrentValue) {
                 lastValue = i;
+                lastValueAge = 0;
             } else if (frameLoBounded) {
-                int last = buffer.getInt(wrapRingIndex((long) loIdx + frameSize - 1, bufferSize) * Integer.BYTES);
-                if (last != Decimals.DECIMAL32_NULL) {
-                    lastValue = last;
-                } else if (lastValue == Decimals.DECIMAL32_NULL && frameSize >= 2) {
-                    long idx = wrapRingIndex((long) loIdx + frameSize - 2, bufferSize);
-                    for (int j = frameSize - 2; 0 <= j; j--) {
-                        int v = buffer.getInt(idx * Integer.BYTES);
-                        if (v != Decimals.DECIMAL32_NULL) {
-                            lastValue = v;
-                            break;
-                        }
-                        idx = prevRingIndex(idx, bufferSize);
+                lastValueAge++;
+                if (!frameIncludesCurrentValue) {
+                    int last = buffer.getInt(wrapRingIndex((long) loIdx + frameSize - 1, bufferSize) * Integer.BYTES);
+                    if (last != Decimals.DECIMAL32_NULL) {
+                        lastValue = last;
+                        lastValueAge = 0;
                     }
                 }
             } else {
@@ -9318,8 +9347,9 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
             }
 
             cacheValue = lastValue;
-            if (frameLoBounded && buffer.getInt((long) loIdx * Integer.BYTES) == lastValue) {
+            if (frameLoBounded && lastValueAge >= maxLastValueAge) {
                 cacheValue = Decimals.DECIMAL32_NULL;
+                lastValueAge = 0;
             }
             buffer.putInt((long) loIdx * Integer.BYTES, i);
             loIdx = advanceRingIndex(loIdx, bufferSize);
@@ -11103,6 +11133,7 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
         private final boolean frameIncludesCurrentValue;
         private final boolean frameLoBounded;
         private final int frameSize;
+        private final int maxLastValueAge;
         private final ArrayColumnTypes keyColumnTypes;
         private final boolean liveView;
         private final ArrayColumnTypes mapValueTypes;
@@ -11133,6 +11164,7 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                 frameLoBounded = false;
             }
             this.frameIncludesCurrentValue = rowsHi == 0;
+            this.maxLastValueAge = frameIncludesCurrentValue ? frameSize : frameSize - 1;
             this.memory = memory;
             this.type = type;
             this.liveView = liveView;
@@ -11170,6 +11202,7 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
 
             long loIdx;
             long startOffset;
+            int lastValueAge = 0;
             long d = arg.getDecimal64(record);
 
             if (value.isNew()) {
@@ -11188,23 +11221,20 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                 }
             } else {
                 lastValue = value.getLong(0);
-                loIdx = value.getLong(1);
+                final long position = value.getLong(1);
+                loIdx = Numbers.decodeLowInt(position);
+                lastValueAge = Numbers.decodeHighInt(position);
                 startOffset = value.getLong(2);
                 if (d != Decimals.DECIMAL64_NULL && frameIncludesCurrentValue) {
                     lastValue = d;
+                    lastValueAge = 0;
                 } else if (frameLoBounded) {
-                    long last = memory.getLong(startOffset + wrapRingIndex(loIdx + frameSize - 1, bufferSize) * Long.BYTES);
-                    if (last != Decimals.DECIMAL64_NULL) {
-                        lastValue = last;
-                    } else if (lastValue == Decimals.DECIMAL64_NULL && frameSize >= 2) {
-                        long idx = wrapRingIndex(loIdx + frameSize - 2, bufferSize);
-                        for (int i = frameSize - 2; 0 <= i; i--) {
-                            long v = memory.getLong(startOffset + idx * Long.BYTES);
-                            if (v != Decimals.DECIMAL64_NULL) {
-                                lastValue = v;
-                                break;
-                            }
-                            idx = prevRingIndex(idx, bufferSize);
+                    lastValueAge++;
+                    if (!frameIncludesCurrentValue) {
+                        long last = memory.getLong(startOffset + wrapRingIndex(loIdx + frameSize - 1, bufferSize) * Long.BYTES);
+                        if (last != Decimals.DECIMAL64_NULL) {
+                            lastValue = last;
+                            lastValueAge = 0;
                         }
                     }
                 } else {
@@ -11218,11 +11248,12 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
             }
 
             long nextLastValue = lastValue;
-            if (frameLoBounded && memory.getLong(startOffset + loIdx * Long.BYTES) == lastValue) {
+            if (frameLoBounded && lastValueAge >= maxLastValueAge) {
                 nextLastValue = Decimals.DECIMAL64_NULL;
+                lastValueAge = 0;
             }
             value.putLong(0, nextLastValue);
-            value.putLong(1, advanceRingIndex(loIdx, bufferSize));
+            value.putLong(1, Numbers.encodeLowHighInts((int) advanceRingIndex(loIdx, bufferSize), lastValueAge));
             value.putLong(2, startOffset);
             memory.putLong(startOffset + loIdx * Long.BYTES, d);
         }
@@ -11330,6 +11361,19 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
             if (tombstoneValueIndex >= 0) {
                 value.putByte(tombstoneValueIndex, (byte) 0);
             }
+            assert frameLoBounded;
+            long restoredValue = Numbers.LONG_NULL;
+            int restoredAge = 0;
+            for (int age = 0; age < maxLastValueAge; age++) {
+                final long v = memory.getLong(newStartOffset + (loIdx + maxLastValueAge - 1 - age) % bufferSize * Long.BYTES);
+                if (v != Numbers.LONG_NULL) {
+                    restoredValue = v;
+                    restoredAge = age;
+                    break;
+                }
+            }
+            value.putLong(0, restoredValue);
+            value.putLong(1, Numbers.encodeLowHighInts((int) loIdx, restoredAge));
             return offset;
         }
 
@@ -11347,7 +11391,7 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
         @Override
         public void freezeCheckpointState(LiveViewStatePageWriter sink, MapValue value) {
             sink.putLong(value.getLong(0));
-            sink.putLong(value.getLong(1));
+            sink.putLong(Numbers.decodeLowInt(value.getLong(1)));
             final long startOffset = value.getLong(2);
             for (int i = 0; i < bufferSize; i++) {
                 sink.putLong(memory.getLong(startOffset + (long) i * Long.BYTES));
@@ -11474,6 +11518,8 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
         private final boolean frameIncludesCurrentValue;
         private final boolean frameLoBounded;
         private final int frameSize;
+        private final int maxLastValueAge;
+        private int lastValueAge;
         private final int type;
         private long cacheValue = Decimals.DECIMAL64_NULL;
         private long lastValue = Decimals.DECIMAL64_NULL;
@@ -11492,6 +11538,7 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                 frameLoBounded = false;
             }
             frameIncludesCurrentValue = rowsHi == 0;
+            this.maxLastValueAge = frameIncludesCurrentValue ? frameSize : frameSize - 1;
             this.buffer = memory;
             this.type = type;
         }
@@ -11508,19 +11555,14 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
             lastValue = cacheValue;
             if (d != Decimals.DECIMAL64_NULL && frameIncludesCurrentValue) {
                 lastValue = d;
+                lastValueAge = 0;
             } else if (frameLoBounded) {
-                long last = buffer.getLong(wrapRingIndex((long) loIdx + frameSize - 1, bufferSize) * Long.BYTES);
-                if (last != Decimals.DECIMAL64_NULL) {
-                    lastValue = last;
-                } else if (lastValue == Decimals.DECIMAL64_NULL && frameSize >= 2) {
-                    long idx = wrapRingIndex((long) loIdx + frameSize - 2, bufferSize);
-                    for (int i = frameSize - 2; 0 <= i; i--) {
-                        long v = buffer.getLong(idx * Long.BYTES);
-                        if (v != Decimals.DECIMAL64_NULL) {
-                            lastValue = v;
-                            break;
-                        }
-                        idx = prevRingIndex(idx, bufferSize);
+                lastValueAge++;
+                if (!frameIncludesCurrentValue) {
+                    long last = buffer.getLong(wrapRingIndex((long) loIdx + frameSize - 1, bufferSize) * Long.BYTES);
+                    if (last != Decimals.DECIMAL64_NULL) {
+                        lastValue = last;
+                        lastValueAge = 0;
                     }
                 }
             } else {
@@ -11533,8 +11575,9 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
             }
 
             cacheValue = lastValue;
-            if (frameLoBounded && buffer.getLong((long) loIdx * Long.BYTES) == lastValue) {
+            if (frameLoBounded && lastValueAge >= maxLastValueAge) {
                 cacheValue = Decimals.DECIMAL64_NULL;
+                lastValueAge = 0;
             }
             buffer.putLong((long) loIdx * Long.BYTES, d);
             loIdx = advanceRingIndex(loIdx, bufferSize);
@@ -13308,6 +13351,7 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
         private final boolean frameIncludesCurrentValue;
         private final boolean frameLoBounded;
         private final int frameSize;
+        private final int maxLastValueAge;
         private final ArrayColumnTypes keyColumnTypes;
         private final boolean liveView;
         private final ArrayColumnTypes mapValueTypes;
@@ -13338,6 +13382,7 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                 frameLoBounded = false;
             }
             this.frameIncludesCurrentValue = rowsHi == 0;
+            this.maxLastValueAge = frameIncludesCurrentValue ? frameSize : frameSize - 1;
             this.memory = memory;
             this.type = type;
             this.liveView = liveView;
@@ -13375,6 +13420,7 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
 
             long loIdx;
             long startOffset;
+            int lastValueAge = 0;
             byte b = arg.getDecimal8(record);
 
             if (value.isNew()) {
@@ -13393,23 +13439,20 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                 }
             } else {
                 lastValue = (byte) value.getLong(0);
-                loIdx = value.getLong(1);
+                final long position = value.getLong(1);
+                loIdx = Numbers.decodeLowInt(position);
+                lastValueAge = Numbers.decodeHighInt(position);
                 startOffset = value.getLong(2);
                 if (b != Decimals.DECIMAL8_NULL && frameIncludesCurrentValue) {
                     lastValue = b;
+                    lastValueAge = 0;
                 } else if (frameLoBounded) {
-                    byte last = memory.getByte(startOffset + wrapRingIndex(loIdx + frameSize - 1, bufferSize) * Byte.BYTES);
-                    if (last != Decimals.DECIMAL8_NULL) {
-                        lastValue = last;
-                    } else if (lastValue == Decimals.DECIMAL8_NULL && frameSize >= 2) {
-                        long idx = wrapRingIndex(loIdx + frameSize - 2, bufferSize);
-                        for (int i = frameSize - 2; 0 <= i; i--) {
-                            byte v = memory.getByte(startOffset + idx * Byte.BYTES);
-                            if (v != Decimals.DECIMAL8_NULL) {
-                                lastValue = v;
-                                break;
-                            }
-                            idx = prevRingIndex(idx, bufferSize);
+                    lastValueAge++;
+                    if (!frameIncludesCurrentValue) {
+                        byte last = memory.getByte(startOffset + wrapRingIndex(loIdx + frameSize - 1, bufferSize) * Byte.BYTES);
+                        if (last != Decimals.DECIMAL8_NULL) {
+                            lastValue = last;
+                            lastValueAge = 0;
                         }
                     }
                 } else {
@@ -13423,11 +13466,12 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
             }
 
             byte nextLastValue = lastValue;
-            if (frameLoBounded && memory.getByte(startOffset + loIdx * Byte.BYTES) == lastValue) {
+            if (frameLoBounded && lastValueAge >= maxLastValueAge) {
                 nextLastValue = Decimals.DECIMAL8_NULL;
+                lastValueAge = 0;
             }
             value.putLong(0, nextLastValue);
-            value.putLong(1, advanceRingIndex(loIdx, bufferSize));
+            value.putLong(1, Numbers.encodeLowHighInts((int) advanceRingIndex(loIdx, bufferSize), lastValueAge));
             value.putLong(2, startOffset);
             memory.putByte(startOffset + loIdx * Byte.BYTES, b);
         }
@@ -13535,6 +13579,19 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
             if (tombstoneValueIndex >= 0) {
                 value.putByte(tombstoneValueIndex, (byte) 0);
             }
+            assert frameLoBounded;
+            byte restoredValue = Decimals.DECIMAL8_NULL;
+            int restoredAge = 0;
+            for (int age = 0; age < maxLastValueAge; age++) {
+                final byte v = memory.getByte(newStartOffset + (loIdx + maxLastValueAge - 1 - age) % bufferSize * Byte.BYTES);
+                if (v != Decimals.DECIMAL8_NULL) {
+                    restoredValue = v;
+                    restoredAge = age;
+                    break;
+                }
+            }
+            value.putLong(0, restoredValue);
+            value.putLong(1, Numbers.encodeLowHighInts((int) loIdx, restoredAge));
             return offset;
         }
 
@@ -13552,7 +13609,7 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
         @Override
         public void freezeCheckpointState(LiveViewStatePageWriter sink, MapValue value) {
             sink.putLong(value.getLong(0));
-            sink.putLong(value.getLong(1));
+            sink.putLong(Numbers.decodeLowInt(value.getLong(1)));
             final long startOffset = value.getLong(2);
             for (int i = 0; i < bufferSize; i++) {
                 sink.putByte(memory.getByte(startOffset + (long) i * Byte.BYTES));
@@ -13679,6 +13736,8 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
         private final boolean frameIncludesCurrentValue;
         private final boolean frameLoBounded;
         private final int frameSize;
+        private final int maxLastValueAge;
+        private int lastValueAge;
         private final int type;
         private byte cacheValue = Decimals.DECIMAL8_NULL;
         private byte lastValue = Decimals.DECIMAL8_NULL;
@@ -13697,6 +13756,7 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                 frameLoBounded = false;
             }
             frameIncludesCurrentValue = rowsHi == 0;
+            this.maxLastValueAge = frameIncludesCurrentValue ? frameSize : frameSize - 1;
             this.buffer = memory;
             this.type = type;
         }
@@ -13713,19 +13773,14 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
             lastValue = cacheValue;
             if (b != Decimals.DECIMAL8_NULL && frameIncludesCurrentValue) {
                 lastValue = b;
+                lastValueAge = 0;
             } else if (frameLoBounded) {
-                byte last = buffer.getByte(wrapRingIndex((long) loIdx + frameSize - 1, bufferSize) * Byte.BYTES);
-                if (last != Decimals.DECIMAL8_NULL) {
-                    lastValue = last;
-                } else if (lastValue == Decimals.DECIMAL8_NULL && frameSize >= 2) {
-                    long idx = wrapRingIndex((long) loIdx + frameSize - 2, bufferSize);
-                    for (int i = frameSize - 2; 0 <= i; i--) {
-                        byte v = buffer.getByte(idx * Byte.BYTES);
-                        if (v != Decimals.DECIMAL8_NULL) {
-                            lastValue = v;
-                            break;
-                        }
-                        idx = prevRingIndex(idx, bufferSize);
+                lastValueAge++;
+                if (!frameIncludesCurrentValue) {
+                    byte last = buffer.getByte(wrapRingIndex((long) loIdx + frameSize - 1, bufferSize) * Byte.BYTES);
+                    if (last != Decimals.DECIMAL8_NULL) {
+                        lastValue = last;
+                        lastValueAge = 0;
                     }
                 }
             } else {
@@ -13738,8 +13793,9 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
             }
 
             cacheValue = lastValue;
-            if (frameLoBounded && buffer.getByte((long) loIdx * Byte.BYTES) == lastValue) {
+            if (frameLoBounded && lastValueAge >= maxLastValueAge) {
                 cacheValue = Decimals.DECIMAL8_NULL;
+                lastValueAge = 0;
             }
             buffer.putByte((long) loIdx * Byte.BYTES, b);
             loIdx = advanceRingIndex(loIdx, bufferSize);
