@@ -38,6 +38,7 @@ import io.questdb.std.str.MutableUtf16Sink;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8s;
 import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
 /**
  * The native dictionary behind a dynamic cast to SYMBOL. It mints 0-based keys in first-seen
@@ -75,6 +76,7 @@ public final class CastToSymbolDictionary extends SqlExecutionResource {
     private static final int INITIAL_HASH_CAPACITY = 16;
     private static final long INITIAL_TEXT_CHUNK_SIZE = 256;
     private static final int LOOKUP_DESCRIPTOR_ENTRY_SIZE = 3 * Long.BYTES;
+    private static final int MAX_DIRECT_PROBES = 16;
     private static final long MAX_TEXT_CHUNK_SIZE = 1 << 20;
     private static final int MEMORY_TAG = MemoryTag.NATIVE_FUNC_RSS;
     private static final int TEXT_DESCRIPTOR_ENTRY_SIZE = 2 * Long.BYTES;
@@ -92,6 +94,7 @@ public final class CastToSymbolDictionary extends SqlExecutionResource {
     private int hashCapacity;
     private int hashMask;
     private int hashThreshold;
+    private boolean isDirectIndexed;
     @Nullable
     private MemoryTracker memoryTracker;
     private int next = 1;
@@ -133,6 +136,7 @@ public final class CastToSymbolDictionary extends SqlExecutionResource {
         hashCapacity = 0;
         hashMask = 0;
         hashThreshold = 0;
+        isDirectIndexed = false;
         next = 1;
         memoryTracker = null;
     }
@@ -195,6 +199,11 @@ public final class CastToSymbolDictionary extends SqlExecutionResource {
         return addKey(slot, hash, text, utf8Address);
     }
 
+    @TestOnly
+    public boolean isDirectIndexed() {
+        return isDirectIndexed;
+    }
+
     /**
      * Returns the key of the given scalar, or -1 when it has none yet. Only for a dictionary
      * constructed with a lookup field.
@@ -204,7 +213,7 @@ public final class CastToSymbolDictionary extends SqlExecutionResource {
         if (hashAddress == 0) {
             return -1;
         }
-        final int storedKey = Unsafe.getInt(hashAddress + ((long) findScalarSlot(value, Hash.hashLong32(value)) << 2));
+        final int storedKey = Unsafe.getInt(hashAddress + ((long) findScalarSlot(value) << 2));
         return storedKey - 1;
     }
 
@@ -214,12 +223,18 @@ public final class CastToSymbolDictionary extends SqlExecutionResource {
      */
     public int put(long value, CharSequence text) {
         assert descriptorEntrySize == LOOKUP_DESCRIPTOR_ENTRY_SIZE;
-        ensureHashTable();
+        if (hashAddress == 0) {
+            ensureHashTable();
+            isDirectIndexed = true;
+        }
         growForNewKey();
-        final int hash = Hash.hashLong32(value);
-        final int slot = findScalarSlot(value, hash);
+        int slot = findScalarSlot(value);
+        if (isDirectIndexed && ((slot - (int) value) & hashMask) > MAX_DIRECT_PROBES) {
+            switchToHashing();
+            slot = findScalarSlot(value);
+        }
         assert Unsafe.getInt(hashAddress + ((long) slot << 2)) == 0;
-        return addKey(slot, hash, text, value);
+        return addKey(slot, Hash.hashLong32(value), text, value);
     }
 
     /**
@@ -349,10 +364,8 @@ public final class CastToSymbolDictionary extends SqlExecutionResource {
         }
     }
 
-    private boolean equalsScalar(long value, int key, int hash) {
-        final long descriptor = descriptorsAddress + (long) key * descriptorEntrySize;
-        return Unsafe.getInt(descriptor + DESCRIPTOR_HASH_OFFSET) == hash
-                && Unsafe.getLong(descriptor + DESCRIPTOR_LOOKUP_OFFSET) == value;
+    private boolean equalsScalar(long value, int key) {
+        return Unsafe.getLong(descriptorsAddress + (long) key * descriptorEntrySize + DESCRIPTOR_LOOKUP_OFFSET) == value;
     }
 
     private boolean equalsText(CharSequence value, int key, int hash) {
@@ -400,11 +413,11 @@ public final class CastToSymbolDictionary extends SqlExecutionResource {
         return true;
     }
 
-    private int findScalarSlot(long value, int hash) {
-        int slot = Hash.spread(hash) & hashMask;
+    private int findScalarSlot(long value) {
+        int slot = (isDirectIndexed ? (int) value : Hash.spread(Hash.hashLong32(value))) & hashMask;
         while (true) {
             final int storedKey = Unsafe.getInt(hashAddress + ((long) slot << 2));
-            if (storedKey == 0 || equalsScalar(value, storedKey - 1, hash)) {
+            if (storedKey == 0 || equalsScalar(value, storedKey - 1)) {
                 return slot;
             }
             slot = (slot + 1) & hashMask;
@@ -430,6 +443,19 @@ public final class CastToSymbolDictionary extends SqlExecutionResource {
                 return slot;
             }
             slot = (slot + 1) & hashMask;
+        }
+    }
+
+    private void fillHashTable(long address, int mask) {
+        for (int key = 0; key < next - 1; key++) {
+            final long descriptor = descriptorsAddress + (long) key * descriptorEntrySize;
+            int slot = (isDirectIndexed
+                    ? (int) Unsafe.getLong(descriptor + DESCRIPTOR_LOOKUP_OFFSET)
+                    : Hash.spread(Unsafe.getInt(descriptor + DESCRIPTOR_HASH_OFFSET))) & mask;
+            while (Unsafe.getInt(address + ((long) slot << 2)) != 0) {
+                slot = (slot + 1) & mask;
+            }
+            Unsafe.putInt(address + ((long) slot << 2), key + 1);
         }
     }
 
@@ -475,18 +501,17 @@ public final class CastToSymbolDictionary extends SqlExecutionResource {
         final long newSize = (long) newCapacity * Integer.BYTES;
         final long newAddress = Unsafe.malloc(newSize, MEMORY_TAG, memoryTracker);
         Unsafe.setMemory(newAddress, newSize, (byte) 0);
-        for (int key = 0; key < next - 1; key++) {
-            final int hash = Unsafe.getInt(descriptorsAddress + (long) key * descriptorEntrySize + DESCRIPTOR_HASH_OFFSET);
-            int slot = Hash.spread(hash) & newMask;
-            while (Unsafe.getInt(newAddress + ((long) slot << 2)) != 0) {
-                slot = (slot + 1) & newMask;
-            }
-            Unsafe.putInt(newAddress + ((long) slot << 2), key + 1);
-        }
+        fillHashTable(newAddress, newMask);
         Unsafe.free(hashAddress, (long) hashCapacity * Integer.BYTES, MEMORY_TAG, memoryTracker);
         hashAddress = newAddress;
         hashCapacity = newCapacity;
         hashMask = newMask;
         hashThreshold = newCapacity / 2;
+    }
+
+    private void switchToHashing() {
+        isDirectIndexed = false;
+        Unsafe.setMemory(hashAddress, (long) hashCapacity * Integer.BYTES, (byte) 0);
+        fillHashTable(hashAddress, hashMask);
     }
 }

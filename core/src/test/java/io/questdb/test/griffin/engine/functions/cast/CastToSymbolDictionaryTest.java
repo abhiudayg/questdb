@@ -31,6 +31,7 @@ import io.questdb.griffin.engine.functions.cast.CastToSymbolDictionary;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.MemoryTrackerWorkload;
+import io.questdb.std.Rnd;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.DirectString;
 import io.questdb.std.str.DirectUtf8Sink;
@@ -40,6 +41,9 @@ import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
+
+import java.util.HashMap;
+import java.util.Map;
 
 public class CastToSymbolDictionaryTest extends AbstractCairoTest {
 
@@ -96,6 +100,96 @@ public class CastToSymbolDictionaryTest extends AbstractCairoTest {
                 }
                 Assert.assertNull(dictionary.valueOf(SymbolTable.VALUE_IS_NULL, view));
                 Assert.assertNull(dictionary.valueOf(dictionary.size(), view));
+            } finally {
+                dictionary.clear();
+            }
+        });
+    }
+
+    @Test
+    public void testScalarKeysMatchModelAcrossValueShapes() throws Exception {
+        assertMemoryLeak(() -> {
+            final Rnd rnd = TestUtils.generateRandom(LOG);
+            final CastToSymbolDictionary dictionary = new CastToSymbolDictionary(true);
+            final DirectString view = new DirectString();
+            try {
+                for (int round = 0; round < 50; round++) {
+                    final HashMap<Long, Integer> model = new HashMap<>();
+                    final long stride = 1L << rnd.nextInt(20);
+                    final int range = 1 + rnd.nextInt(5_000);
+                    for (int i = 0; i < 10_000; i++) {
+                        final long value = switch (rnd.nextInt(8)) {
+                            case 0 -> rnd.nextLong();
+                            case 1 -> rnd.nextInt(range) * stride;
+                            case 2 -> -rnd.nextInt(range);
+                            default -> rnd.nextInt(range);
+                        };
+                        final Integer expected = model.get(value);
+                        if (expected == null) {
+                            Assert.assertEquals(-1, dictionary.keyOf(value));
+                            Assert.assertEquals(model.size(), dictionary.put(value, Long.toString(value)));
+                            model.put(value, model.size());
+                        } else {
+                            Assert.assertEquals(expected.intValue(), dictionary.keyOf(value));
+                        }
+                    }
+                    for (Map.Entry<Long, Integer> entry : model.entrySet()) {
+                        Assert.assertEquals(entry.getValue().intValue(), dictionary.keyOf(entry.getKey()));
+                        TestUtils.assertEquals(Long.toString(entry.getKey()), dictionary.valueOf(entry.getValue(), view));
+                    }
+                    dictionary.clear();
+                }
+            } finally {
+                dictionary.clear();
+            }
+        });
+    }
+
+    @Test
+    public void testScalarKeysStayDirectIndexedForDenseValues() throws Exception {
+        assertMemoryLeak(() -> {
+            final CastToSymbolDictionary dictionary = new CastToSymbolDictionary(true);
+            try {
+                for (int v = -5_000; v < 100_000; v++) {
+                    dictionary.put(v, "x");
+                }
+                Assert.assertTrue(dictionary.isDirectIndexed());
+                for (int v = -5_000; v < 100_000; v++) {
+                    Assert.assertEquals(v + 5_000, dictionary.keyOf(v));
+                }
+            } finally {
+                dictionary.clear();
+            }
+        });
+    }
+
+    @Test
+    public void testScalarKeysSwitchToHashingOnLongProbeChains() throws Exception {
+        assertMemoryLeak(() -> {
+            final CastToSymbolDictionary dictionary = new CastToSymbolDictionary(true);
+            try {
+                for (int cycle = 0; cycle < 2; cycle++) {
+                    for (int i = 0; i < 17; i++) {
+                        Assert.assertEquals(i, dictionary.put((long) i << 20, "x"));
+                    }
+                    Assert.assertTrue(dictionary.isDirectIndexed());
+                    Assert.assertEquals(17, dictionary.put(17L << 20, "x"));
+                    Assert.assertFalse(dictionary.isDirectIndexed());
+                    for (int i = 0; i < 18; i++) {
+                        Assert.assertEquals(i, dictionary.keyOf((long) i << 20));
+                    }
+                    dictionary.clear();
+                }
+                for (int v = 0; v < 1_000; v++) {
+                    dictionary.put(v, "x");
+                }
+                Assert.assertTrue(dictionary.isDirectIndexed());
+                Assert.assertEquals(1_000, dictionary.put(1L << 20, "x"));
+                Assert.assertFalse(dictionary.isDirectIndexed());
+                Assert.assertEquals(1_000, dictionary.keyOf(1L << 20));
+                for (int v = 0; v < 1_000; v++) {
+                    Assert.assertEquals(v, dictionary.keyOf(v));
+                }
             } finally {
                 dictionary.clear();
             }
