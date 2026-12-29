@@ -1826,6 +1826,14 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
             // so we end up skipping the refresh.
             minTs = baseTableReader.getMinTimestamp();
             maxTs = baseTableReader.getMaxTimestamp();
+            // Under REFRESH LIMIT the FULL does not truncate the view, so its range also covers the view's rows that
+            // the base table no longer has. The limit below keeps the rows older than the boundary.
+            if (viewDefinition.getRefreshLimitHoursOrMonths() != 0 && !configuration.isMatViewRefreshLimitWallClockEnabled()) {
+                try (TableReader viewReader = engine.getReader(viewToken)) {
+                    minTs = Math.min(minTs, viewReader.getMinTimestamp());
+                    maxTs = Math.max(maxTs, viewReader.getMaxTimestamp());
+                }
+            }
             refreshContext.toBaseTxn = lastTxn;
         }
 

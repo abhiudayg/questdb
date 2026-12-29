@@ -1119,6 +1119,37 @@ public class MatViewTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFullRefreshWithLimitRemovesRowsAfterBaseDropsNewestPartition() throws Exception {
+        assertFullRefreshWithLimit(
+                "ALTER TABLE base_price DROP PARTITION LIST '2023-01-10'",
+                new int[]{1, 2, 3, 4, 5, 6, 7, 8, 9}
+        );
+    }
+
+    @Test
+    public void testFullRefreshWithLimitRemovesRowsAfterBaseDropsOldPartitions() throws Exception {
+        assertFullRefreshWithLimit(
+                "ALTER TABLE base_price DROP PARTITION WHERE ts < '2023-01-07'",
+                new int[]{1, 2, 3, 4, 7, 8, 9, 10}
+        );
+    }
+
+    @Test
+    public void testFullRefreshWithLimitRemovesRowsAfterBaseTruncate() throws Exception {
+        assertFullRefreshWithLimit("TRUNCATE TABLE base_price", new int[]{1, 2, 3, 4});
+    }
+
+    @Test
+    public void testFullRefreshWithWallClockLimitRebuildsFromBoundary() throws Exception {
+        // the wall-clock setting truncates the view and rebuilds it from 01-11 minus the LIMIT
+        setProperty(PropertyKey.CAIRO_MAT_VIEW_REFRESH_LIMIT_WALL_CLOCK_ENABLED, "true");
+        assertFullRefreshWithLimit(
+                "ALTER TABLE base_price DROP PARTITION LIST '2023-01-10'",
+                new int[]{6, 7, 8, 9}
+        );
+    }
+
+    @Test
     public void testAlterRefreshLimitInvalidStatement() throws Exception {
         assertMemoryLeak(() -> {
             executeWithRewriteTimestamp(
@@ -16016,6 +16047,33 @@ public class MatViewTest extends AbstractCairoTest {
                     .expectSize()
                     .noLeakCheck()
                     .returns(expected);
+        });
+    }
+
+    // one base row a day from 01-01 to 01-10 and a LIMIT of 5 days, so the view keeps rows before 01-05 as they are
+    private void assertFullRefreshWithLimit(String baseChange, int[] expectedDays) throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base_price (price INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO base_price SELECT x::INT, timestamp_sequence('2023-01-01', 86_400_000_000L) FROM long_sequence(10)");
+            drainWalQueue();
+            execute("CREATE MATERIALIZED VIEW price_1d REFRESH MANUAL DEFERRED AS " +
+                    "SELECT ts, last(price) AS price FROM base_price SAMPLE BY 1d");
+            currentMicros = parseFloorPartialTimestamp("2023-01-11");
+            execute("REFRESH MATERIALIZED VIEW price_1d FULL");
+            drainQueues();
+            execute("ALTER MATERIALIZED VIEW price_1d SET REFRESH LIMIT 5 DAYS");
+
+            execute(baseChange);
+            drainWalQueue();
+            execute("REFRESH MATERIALIZED VIEW price_1d FULL");
+            drainQueues();
+
+            final StringBuilder expected = new StringBuilder("ts\tprice\n");
+            for (int day : expectedDays) {
+                expected.append("2023-01-").append(day < 10 ? "0" : "").append(day)
+                        .append("T00:00:00.000000Z\t").append(day).append('\n');
+            }
+            assertQuery("price_1d").noLeakCheck().timestamp("ts").expectSize().returns(expected.toString());
         });
     }
 
