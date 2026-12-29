@@ -796,11 +796,16 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
             r.committedFloor = floor;
             r.committedFloorLimitHours = floorLimitHours;
         }
-        final long baseMin;
-        final long baseMax;
+        // the FULL's range covers the rows of the base and of the view
+        long rangeMin;
+        long rangeMax;
         try (TableReader reader = engine.getReader("base_price")) {
-            baseMin = reader.getMinTimestamp();
-            baseMax = reader.getMaxTimestamp();
+            rangeMin = reader.getMinTimestamp();
+            rangeMax = reader.getMaxTimestamp();
+        }
+        try (TableReader reader = engine.getReader("price_1h")) {
+            rangeMin = Math.min(rangeMin, reader.getMinTimestamp());
+            rangeMax = Math.max(rangeMax, reader.getMaxTimestamp());
         }
         final long stagedBoundary = computeStagedBoundary(r, engine, r.limitHours);
         final long[] publishedFloor = {Numbers.LONG_NULL};
@@ -809,16 +814,16 @@ public class MatViewBackfillProtectionFuzzTest extends AbstractCairoTest {
             job.setOnRunningRefreshFloorPublishedForTesting(() -> publishedFloor[0] = state.getRunningRefreshFrozenBoundaryFloor());
             drainMatViewQueue(job);
         }
-        // the FULL publishes the floor it staged when a base row lies at or past its staged boundary
-        assertTimestamp("published floor", Math.max(baseMin, stagedBoundary) <= baseMax ? hourFloor(stagedBoundary) : Numbers.LONG_NULL, publishedFloor[0]);
+        // the FULL publishes the floor it staged when its range reaches its staged boundary
+        assertTimestamp("published floor", Math.max(rangeMin, stagedBoundary) <= rangeMax ? hourFloor(stagedBoundary) : Numbers.LONG_NULL, publishedFloor[0]);
         assertCommittedFloor(r, state, stagedBoundary, r.limitHours);
         // and replaces the buckets from its staged boundary raised by the accepted-backfill frontier minus the limit
         long boundary = stagedBoundary;
         if (acceptedBackfillFrontier != Long.MIN_VALUE) {
             boundary = Math.max(boundary, acceptedBackfillFrontier - r.limitHours * HOUR_MICROS);
         }
-        final long lo = Math.max(baseMin, boundary);
-        return lo <= baseMax ? hourFloor(lo) : Numbers.LONG_NULL;
+        final long lo = Math.max(rangeMin, boundary);
+        return lo <= rangeMax ? hourFloor(lo) : Numbers.LONG_NULL;
     }
 
     // ALTER ... SET REFRESH: another LENGTH, a period added to a view without one, a switch between MANUAL and a period

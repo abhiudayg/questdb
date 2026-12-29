@@ -11025,17 +11025,15 @@ public class MatViewTest extends AbstractCairoTest {
             drainQueues();
 
             // The backfill at 09-10T18:00 survives (boundary clamped at 09-11T12:00).
-            // 09-12 is recomputed from base; 09-13 stays as a stale orphan because its
-            // base partition is gone (the documented "FULL does not wipe stale buckets"
-            // tradeoff). Crucially, NO row appears at 09-10T12:00 -- that would mean the
-            // boundary retreated and the REPLACE_RANGE recomputed it while deleting the
-            // 09-10T18:00 backfill.
+            // 09-12 is recomputed from base; 09-13 goes, since it lies inside the limit and
+            // its base partition is gone. Crucially, NO row appears at 09-10T12:00 -- that
+            // would mean the boundary retreated and the REPLACE_RANGE recomputed it while
+            // deleting the 09-10T18:00 backfill.
             assertQueryNoLeakCheck(
                     replaceExpectedTimestamp("""
                             sym\tprice\tts
                             a\t1.0\t2024-09-10T18:00:00.000000Z
                             a\t6.0\t2024-09-12T12:00:00.000000Z
-                            a\t9.0\t2024-09-13T12:00:00.000000Z
                             """),
                     "price_1h order by ts",
                     "ts",
