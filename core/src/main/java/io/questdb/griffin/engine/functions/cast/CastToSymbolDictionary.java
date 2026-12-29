@@ -251,6 +251,23 @@ public final class CastToSymbolDictionary extends SqlExecutionResource {
         return view.of(Unsafe.getLong(descriptor), Unsafe.getInt(descriptor + DESCRIPTOR_LENGTH_OFFSET));
     }
 
+    /**
+     * A flyweight for {@link #valueOf} that answers {@link #hashCode()} from the hash stored in front
+     * of the text, so consumers that hash a cast's text on every row do not loop over its chars.
+     * Only valueOf() may point it at memory.
+     */
+    public static final class TextView extends DirectString {
+        @Override
+        public int hashCode() {
+            return lo() == hi() ? 0 : Unsafe.getInt(lo() - Integer.BYTES);
+        }
+
+        @Override
+        protected boolean isRaw() {
+            return true;
+        }
+    }
+
     private static long alignedEntrySize(long size) {
         // Keep every entry int-aligned. Besides being friendlier to ARM, this matches the
         // alignment used by the other native UTF-16 maps.
@@ -265,10 +282,14 @@ public final class CastToSymbolDictionary extends SqlExecutionResource {
         // A descriptor holds the payload's absolute address. Text chunks are never reallocated,
         // so that address stays valid for the life of the dictionary and the flyweights valueOf()
         // hands out survive any later key.
-        final long textAddress = allocateEntry(alignedEntrySize((long) len << 1));
+        final long textAddress = allocateEntry(alignedEntrySize(Integer.BYTES + ((long) len << 1))) + Integer.BYTES;
+        int textHash = 0;
         for (int i = 0; i < len; i++) {
-            Unsafe.putChar(textAddress + ((long) i << 1), text.charAt(i));
+            final char c = text.charAt(i);
+            textHash = 31 * textHash + c;
+            Unsafe.putChar(textAddress + ((long) i << 1), c);
         }
+        Unsafe.putInt(textAddress - Integer.BYTES, textHash);
         final int key = next - 1;
         final long descriptor = descriptorsAddress + (long) key * descriptorEntrySize;
         Unsafe.putLong(descriptor, textAddress);

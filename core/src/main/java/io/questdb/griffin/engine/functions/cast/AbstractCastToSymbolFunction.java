@@ -32,7 +32,6 @@ import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.SymbolFunction;
-import io.questdb.std.str.DirectString;
 import io.questdb.std.str.StringSink;
 import org.jetbrains.annotations.Nullable;
 
@@ -45,8 +44,8 @@ public abstract class AbstractCastToSymbolFunction extends SymbolFunction implem
     protected final Function arg;
     private final CastToSymbolDictionary dictionary = new CastToSymbolDictionary(true);
     private final StringSink sink = new StringSink();
-    private final DirectString symbolA = new DirectString();
-    private final DirectString symbolB = new DirectString();
+    private final CastToSymbolDictionary.TextView symbolA = new CastToSymbolDictionary.TextView();
+    private final CastToSymbolDictionary.TextView symbolB = new CastToSymbolDictionary.TextView();
 
     public AbstractCastToSymbolFunction(Function arg) {
         this.arg = arg;

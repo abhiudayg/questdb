@@ -39,7 +39,6 @@ import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.constants.SymbolConstant;
 import io.questdb.std.*;
 import io.questdb.std.IntList;
-import io.questdb.std.str.DirectString;
 import io.questdb.std.str.StringSink;
 import org.jetbrains.annotations.Nullable;
 
@@ -76,8 +75,8 @@ public class CastDoubleToSymbolFunctionFactory implements FunctionFactory {
         private final Function arg;
         private final CastToSymbolDictionary dictionary = new CastToSymbolDictionary(true);
         private final StringSink sink = new StringSink();
-        private final DirectString symbolA = new DirectString();
-        private final DirectString symbolB = new DirectString();
+        private final CastToSymbolDictionary.TextView symbolA = new CastToSymbolDictionary.TextView();
+        private final CastToSymbolDictionary.TextView symbolB = new CastToSymbolDictionary.TextView();
 
         public Func(Function arg) {
             this.arg = arg;

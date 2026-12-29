@@ -26,8 +26,12 @@ package io.questdb.test.griffin.engine.functions.cast;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.sql.Record;
+import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.griffin.engine.functions.cast.CastToSymbolDictionary;
+import io.questdb.std.Chars;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.MemoryTrackerWorkload;
@@ -98,6 +102,69 @@ public class CastToSymbolDictionaryTest extends AbstractCairoTest {
                 Assert.assertNull(dictionary.valueOf(dictionary.size(), view));
             } finally {
                 dictionary.clear();
+            }
+        });
+    }
+
+    @Test
+    public void testTextViewCarriesTheHashOfItsText() throws Exception {
+        assertMemoryLeak(() -> {
+            final String[] texts = {"", "a", "100001", "żółw", "\uD83D\uDE00 four bytes", "x".repeat(2_000)};
+            final CastToSymbolDictionary byText = new CastToSymbolDictionary(false);
+            final CastToSymbolDictionary byUtf8 = new CastToSymbolDictionary(true);
+            final CastToSymbolDictionary byScalar = new CastToSymbolDictionary(true);
+            final CastToSymbolDictionary.TextView view = new CastToSymbolDictionary.TextView();
+            final StringSink decodeSink = new StringSink();
+            try {
+                Assert.assertEquals(0, view.hashCode());
+                for (int i = 0; i < texts.length; i++) {
+                    byText.intern(texts[i]);
+                    byUtf8.intern(new Utf8String(texts[i]), decodeSink);
+                    byScalar.put(i, texts[i]);
+                }
+                for (CastToSymbolDictionary dictionary : new CastToSymbolDictionary[]{byText, byUtf8, byScalar}) {
+                    for (int key = 0; key < texts.length; key++) {
+                        final CharSequence text = dictionary.valueOf(key, view);
+                        TestUtils.assertEquals(texts[key], text);
+                        Assert.assertTrue(DirectString.isRawView(text));
+                        Assert.assertEquals(texts[key].hashCode(), text.hashCode());
+                        Assert.assertEquals(texts[key].hashCode(), Chars.hashCode(text));
+                    }
+                }
+            } finally {
+                byText.clear();
+                byUtf8.clear();
+                byScalar.clear();
+            }
+        });
+    }
+
+    @Test
+    public void testSymbolCastsHandOutHashCarryingText() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE t AS (SELECT
+                        1 i, 1L l, 1.5 d, 1.5f f, 1::date dt, 1::timestamp ts, 'ab' s, 'żab'::varchar v
+                    FROM long_sequence(1))
+                    """);
+            final String sql = "SELECT i::symbol, l::symbol, d::symbol, f::symbol, dt::symbol, ts::symbol, s::symbol, v::symbol FROM t";
+            try (
+                    RecordCursorFactory factory = select(sql);
+                    RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+            ) {
+                final Record record = cursor.getRecord();
+                Assert.assertTrue(cursor.hasNext());
+                for (int column = 0; column < 8; column++) {
+                    // the STRING cast passes its argument's text through getSymbol()
+                    if (column != 6) {
+                        Assert.assertTrue(record.getSymA(column) instanceof CastToSymbolDictionary.TextView);
+                        Assert.assertTrue(record.getSymB(column) instanceof CastToSymbolDictionary.TextView);
+                    } else {
+                        Assert.assertEquals(0, record.getInt(column));
+                    }
+                    Assert.assertTrue(cursor.getSymbolTable(column).valueOf(0) instanceof CastToSymbolDictionary.TextView);
+                    Assert.assertTrue(cursor.newSymbolTable(column).valueOf(0) instanceof CastToSymbolDictionary.TextView);
+                }
             }
         });
     }

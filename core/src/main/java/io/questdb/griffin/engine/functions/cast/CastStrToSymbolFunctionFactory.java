@@ -40,7 +40,6 @@ import io.questdb.griffin.engine.functions.constants.SymbolConstant;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
-import io.questdb.std.str.DirectString;
 import org.jetbrains.annotations.Nullable;
 
 public class CastStrToSymbolFunctionFactory implements FunctionFactory {
@@ -69,8 +68,8 @@ public class CastStrToSymbolFunctionFactory implements FunctionFactory {
     public static class Func extends SymbolFunction implements UnaryFunction {
         private final Function arg;
         private final CastToSymbolDictionary dictionary = new CastToSymbolDictionary(false);
-        private final DirectString symbolA = new DirectString();
-        private final DirectString symbolB = new DirectString();
+        private final CastToSymbolDictionary.TextView symbolA = new CastToSymbolDictionary.TextView();
+        private final CastToSymbolDictionary.TextView symbolB = new CastToSymbolDictionary.TextView();
 
         public Func(Function arg) {
             this.arg = arg;

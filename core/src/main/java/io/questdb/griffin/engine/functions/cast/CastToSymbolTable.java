@@ -25,7 +25,6 @@
 package io.questdb.griffin.engine.functions.cast;
 
 import io.questdb.cairo.sql.SymbolTable;
-import io.questdb.std.str.DirectString;
 
 /**
  * The key-to-value view a cast-to-symbol function hands out from {@code newSymbolTable()}.
@@ -51,8 +50,8 @@ import io.questdb.std.str.DirectString;
  */
 public final class CastToSymbolTable implements SymbolTable {
     private final CastToSymbolDictionary dictionary;
-    private final DirectString viewA = new DirectString();
-    private final DirectString viewB = new DirectString();
+    private final CastToSymbolDictionary.TextView viewA = new CastToSymbolDictionary.TextView();
+    private final CastToSymbolDictionary.TextView viewB = new CastToSymbolDictionary.TextView();
 
     public CastToSymbolTable(CastToSymbolDictionary dictionary) {
         this.dictionary = dictionary;

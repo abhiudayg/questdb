@@ -42,7 +42,6 @@ import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
-import io.questdb.std.str.DirectString;
 import io.questdb.std.str.StringSink;
 import org.jetbrains.annotations.Nullable;
 
@@ -86,8 +85,8 @@ public class CastLongToSymbolFunctionFactory implements FunctionFactory {
         private final Function arg;
         private final CastToSymbolDictionary dictionary = new CastToSymbolDictionary(true);
         private final StringSink sink = new StringSink();
-        private final DirectString symbolA = new DirectString();
-        private final DirectString symbolB = new DirectString();
+        private final CastToSymbolDictionary.TextView symbolA = new CastToSymbolDictionary.TextView();
+        private final CastToSymbolDictionary.TextView symbolB = new CastToSymbolDictionary.TextView();
 
         public Func(Function arg) {
             this.arg = arg;
