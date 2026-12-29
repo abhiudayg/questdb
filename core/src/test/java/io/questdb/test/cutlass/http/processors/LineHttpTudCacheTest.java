@@ -43,11 +43,13 @@ import io.questdb.cutlass.line.tcp.SymbolCache;
 import io.questdb.cutlass.line.tcp.WalTableUpdateDetails;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
+import io.questdb.std.LowerCaseUtf8SequenceObjHashMap;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
 import io.questdb.std.WeakClosableObjectPool;
 import io.questdb.std.datetime.CommonUtils;
+import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.LogCapture;
@@ -70,6 +72,48 @@ public class LineHttpTudCacheTest extends AbstractCairoTest {
             + Files.PAGE_SIZE + ']';
     private static final String SERVER_TIMESTAMP_MESSAGE = "table: v; backfill row without a designated timestamp takes the server's time, "
             + "which falls in or past the managed zone of the materialized view";
+
+    @Test
+    public void testEvictingDroppedTableKeepsCollidingTableCached() throws Exception {
+        assertMemoryLeak(() -> {
+            final String collider = colliderOf("s");
+            try (IlpRequest request = new IlpRequest()) {
+                request.append(AllowAllSecurityContext.INSTANCE, "s x=1i " + micros("2024-09-10T00:00"));
+                final WalTableUpdateDetails colliderTud = request.append(
+                        AllowAllSecurityContext.INSTANCE, collider + " x=1i " + micros("2024-09-10T00:00"));
+                request.commitAll();
+                execute("DROP TABLE s");
+
+                request.append(AllowAllSecurityContext.INSTANCE, "s x=2i " + micros("2024-09-10T00:00"));
+                Assert.assertSame(colliderTud, request.append(
+                        AllowAllSecurityContext.INSTANCE, collider + " x=2i " + micros("2024-09-10T00:00")));
+                request.commitAll();
+            }
+            drainWalQueue();
+            assertQuery("SELECT x FROM s").noLeakCheck().expectSize().returns("x\n2\n");
+            assertQuery("SELECT x FROM " + collider).noLeakCheck().expectSize().returns("x\n1\n2\n");
+        });
+    }
+
+    @Test
+    public void testEvictingDroppedTableKeepsUncommittedRowsOfCollidingTable() throws Exception {
+        assertMemoryLeak(() -> {
+            final String collider = colliderOf("s");
+            try (IlpRequest request = new IlpRequest()) {
+                request.append(AllowAllSecurityContext.INSTANCE, "s x=1i " + micros("2024-09-10T00:00"));
+                request.append(AllowAllSecurityContext.INSTANCE, collider + " x=1i " + micros("2024-09-10T00:00"));
+                request.commitAll();
+                execute("DROP TABLE s");
+
+                request.append(AllowAllSecurityContext.INSTANCE, collider + " x=2i " + micros("2024-09-10T00:00"));
+                request.append(AllowAllSecurityContext.INSTANCE, "s x=2i " + micros("2024-09-10T00:00"));
+                request.commitAll();
+            }
+            drainWalQueue();
+            assertQuery("SELECT x FROM s").noLeakCheck().expectSize().returns("x\n2\n");
+            assertQuery("SELECT x FROM " + collider).noLeakCheck().expectSize().returns("x\n1\n2\n");
+        });
+    }
 
     @Test
     public void testAppendAuthorizesViewLineWithoutTimestampFirst() throws Exception {
@@ -586,6 +630,18 @@ public class LineHttpTudCacheTest extends AbstractCairoTest {
             return cache.getTableUpdateDetails(AllowAllSecurityContext.INSTANCE, parser, symbolCachePool);
         } finally {
             Unsafe.free(lo, line.length(), MemoryTag.NATIVE_DEFAULT);
+        }
+    }
+
+    // a table name whose home slot in the cache's map is the home slot of the given name
+    private static String colliderOf(String tableName) {
+        final LowerCaseUtf8SequenceObjHashMap<Object> map = new LowerCaseUtf8SequenceObjHashMap<>();
+        final int slot = map.keyIndex(new Utf8String(tableName));
+        for (int i = 0; ; i++) {
+            final String candidate = "t" + i;
+            if (map.keyIndex(new Utf8String(candidate)) == slot) {
+                return candidate;
+            }
         }
     }
 

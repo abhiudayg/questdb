@@ -175,7 +175,7 @@ public class LineHttpTudCache implements QuietCloseable {
                 tableUpdateDetails.removeAt(key);
                 Misc.free(tud);
                 // continue and re-create the tud
-                key = -key - 1;
+                key = tableUpdateDetails.keyIndex(parser.getMeasurementName());
             }
         }
 
