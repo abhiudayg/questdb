@@ -748,6 +748,8 @@ public class AlterOperation extends AbstractOperation implements Mutable {
 
     private void applyDetachPartition(MetadataService svc) {
         boolean detached = false;
+        int refusedIndex = -1;
+        AttachDetachStatus refusedStatus = null;
         try {
             for (int i = 0, n = extraInfo.size() / 2; i < n; i++) {
                 final long partitionTimestamp = extraInfo.getQuick(i * 2);
@@ -759,17 +761,21 @@ public class AlterOperation extends AbstractOperation implements Mutable {
                     // The writer does not know the SQL text; an error it throws points at the partition literal too
                     throw e.position(partitionPosition);
                 }
-                if (AttachDetachStatus.OK != attachDetachStatus) {
-                    throw attachDetachStatus.getException(
-                            partitionPosition,
-                            attachDetachStatus,
-                            tableToken,
-                            svc.getTimestampType(),
-                            svc.getPartitionBy(),
-                            partitionTimestamp
-                    );
+                if (AttachDetachStatus.OK == attachDetachStatus) {
+                    detached = true;
+                    continue;
                 }
-                detached = true;
+                final CairoException e = detachException(svc, attachDetachStatus, i);
+                if (!e.isWALTolerable()) {
+                    throw e;
+                }
+                if (refusedIndex < 0) {
+                    refusedIndex = i;
+                    refusedStatus = attachDetachStatus;
+                }
+            }
+            if (refusedIndex > -1) {
+                throw detachException(svc, refusedStatus, refusedIndex);
             }
         } finally {
             // One durable epoch covers the whole list, including the partitions detached before a failure, and
@@ -799,16 +805,19 @@ public class AlterOperation extends AbstractOperation implements Mutable {
 
     private void applyDropPartition(MetadataService svc) {
         // long list is a set of two longs per partition - (timestamp, partitionNamePosition)
+        int refusedIndex = -1;
         for (int i = 0, n = extraInfo.size() / 2; i < n; i++) {
-            long partitionTimestamp = extraInfo.getQuick(i * 2);
-            if (!svc.removePartition(partitionTimestamp)) {
-                throw CairoException.partitionManipulationRecoverable()
-                        .put("could not remove partition [table=").put(getTableToken().getTableName())
-                        .put(", partitionTimestamp=").ts(svc.getMetadata().getTimestampType(), partitionTimestamp)
-                        .put(", partitionBy=").put(PartitionBy.toString(svc.getPartitionBy()))
-                        .put(']')
-                        .position((int) extraInfo.getQuick(i * 2 + 1));
+            if (!svc.removePartition(extraInfo.getQuick(i * 2)) && refusedIndex < 0) {
+                refusedIndex = i;
             }
+        }
+        if (refusedIndex > -1) {
+            throw CairoException.partitionManipulationRecoverable()
+                    .put("could not remove partition [table=").put(getTableToken().getTableName())
+                    .put(", partitionTimestamp=").ts(svc.getMetadata().getTimestampType(), extraInfo.getQuick(refusedIndex * 2))
+                    .put(", partitionBy=").put(PartitionBy.toString(svc.getPartitionBy()))
+                    .put(']')
+                    .position((int) extraInfo.getQuick(refusedIndex * 2 + 1));
         }
     }
 
@@ -957,6 +966,17 @@ public class AlterOperation extends AbstractOperation implements Mutable {
         isMatViewColumnChange = false;
         compiledMatViewColumnMapping = null;
         compiledMatViewDefinitionSeqTxn = -1;
+    }
+
+    private CairoException detachException(MetadataService svc, AttachDetachStatus status, int index) {
+        return status.getException(
+                (int) extraInfo.getQuick(index * 2 + 1),
+                status,
+                tableToken,
+                svc.getTimestampType(),
+                svc.getPartitionBy(),
+                extraInfo.getQuick(index * 2)
+        );
     }
 
     private void doApply(MetadataService svc, boolean contextAllowsAnyStructureChanges) {

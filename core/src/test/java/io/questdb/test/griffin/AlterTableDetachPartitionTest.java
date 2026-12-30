@@ -3922,6 +3922,61 @@ public class AlterTableDetachPartitionTest extends AbstractAlterTableAttachParti
         });
     }
 
+    @Test
+    public void testDetachListDetachesEveryListedPartition() throws Exception {
+        assertMemoryLeak(() -> {
+            createThreeDays("BYPASS WAL");
+            execute("ALTER TABLE tab DETACH PARTITION LIST '2024-01-01', '2024-01-02'");
+            assertQuery("SELECT x FROM tab").noLeakCheck().expectSize().returns("x\n3\n");
+        });
+    }
+
+    @Test
+    public void testDetachListDetachesPartitionsAfterRefusedOnes() throws Exception {
+        assertMemoryLeak(() -> {
+            createThreeDays("BYPASS WAL");
+            try {
+                execute("ALTER TABLE tab DETACH PARTITION LIST '2024-01-03', '2019-06-01', '2024-01-01', '2024-01-02'");
+                Assert.fail();
+            } catch (CairoException e) {
+                Assert.assertEquals(38, e.getPosition());
+                TestUtils.assertContains(e.getFlyweightMessage(), "could not detach partition [table=tab, detachStatus=DETACH_ERR_ACTIVE");
+            }
+            assertQuery("SELECT x FROM tab").noLeakCheck().expectSize().returns("x\n3\n");
+        });
+    }
+
+    @Test
+    public void testDetachListDetachesPartitionsAfterMissingOneOnWalTable() throws Exception {
+        assertMemoryLeak(() -> {
+            createThreeDays("WAL");
+            execute("ALTER TABLE tab DETACH PARTITION LIST '2024-01-01', '2019-06-01', '2024-01-02'");
+            drainWalQueue();
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(engine.verifyTableName("tab")));
+            assertQuery("SELECT x FROM tab").noLeakCheck().expectSize().returns("x\n3\n");
+        });
+    }
+
+    @Test
+    public void testDetachListStopsAtCriticalFailureAfterRefusedPartition() throws Exception {
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public int hardLink(LPSZ src, LPSZ hardLink) {
+                return Utf8s.containsAscii(hardLink, DETACHING_DIR_MARKER) ? -1 : super.hardLink(src, hardLink);
+            }
+
+            @Override
+            public boolean isCrossDeviceCopyError(int errno) {
+                return false;
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            createThreeDays("BYPASS WAL");
+            assertFailure("ALTER TABLE tab DETACH PARTITION LIST '2019-06-01', '2024-01-01', '2024-01-02'", DETACH_ERR_HARD_LINK.name());
+            assertQuery("SELECT x FROM tab").noLeakCheck().expectSize().inferRandomAccess().returns("x\n1\n2\n3\n");
+        });
+    }
+
     /**
      * The rename that gives a committed DETACH its .detached name fails with a Windows-style errno, and the statement
      * says so. Nothing retries it in the statement's writer; the next writer open gives the partition its name.
@@ -7502,6 +7557,12 @@ public class AlterTableDetachPartitionTest extends AbstractAlterTableAttachParti
             }
             assertFailure(operation, errorMsg);
         });
+    }
+
+    private void createThreeDays(String walMode) throws SqlException {
+        execute("CREATE TABLE tab (ts " + timestampType.getTypeName() + ", x INT) TIMESTAMP(ts) PARTITION BY DAY " + walMode);
+        execute("INSERT INTO tab VALUES ('2024-01-01', 1), ('2024-01-02', 2), ('2024-01-03', 3)");
+        drainWalQueue();
     }
 
     private void assertFailure(String operation, String errorMsg) {

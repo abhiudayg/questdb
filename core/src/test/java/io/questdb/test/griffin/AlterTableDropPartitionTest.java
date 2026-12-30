@@ -280,6 +280,36 @@ public class AlterTableDropPartitionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDropPartitionListDropsPartitionsAfterMissingOne() throws Exception {
+        assertMemoryLeak(() -> {
+            createFourDays("x", "BYPASS WAL");
+            try {
+                execute("ALTER TABLE x DROP PARTITION LIST '2020-01-01', '2019-06-01', '2019-07-01', '2020-01-02'");
+                Assert.fail();
+            } catch (CairoException e) {
+                Assert.assertEquals(48, e.getPosition());
+                TestUtils.assertContains(e.getFlyweightMessage(), "could not remove partition [table=x, partitionTimestamp=2019-06-01");
+            }
+            assertQuery("SELECT v FROM x").noLeakCheck().expectSize().returns("v\n3\n4\n");
+        });
+    }
+
+    @Test
+    public void testDropPartitionListDropsPartitionsAfterMissingOneOnWalTable() throws Exception {
+        assertMemoryLeak(() -> {
+            createFourDays("x", "WAL");
+            createFourDays("y", "WAL");
+            execute("ALTER TABLE x DROP PARTITION LIST '2020-01-01', '2019-06-01', '2020-01-02'");
+            execute("ALTER TABLE y DROP PARTITION LIST '2019-06-01', '2020-01-01', '2020-01-01', '2020-01-02'");
+            drainWalQueue();
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(engine.verifyTableName("x")));
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(engine.verifyTableName("y")));
+            assertQuery("SELECT v FROM x").noLeakCheck().expectSize().returns("v\n3\n4\n");
+            assertQuery("SELECT v FROM y").noLeakCheck().expectSize().returns("v\n3\n4\n");
+        });
+    }
+
+    @Test
     public void testDropPartitionExpectListOrWhere() throws Exception {
         createXAndAssertException("alter table x drop partition", 28, "'list' or 'where' expected");
     }
@@ -1487,6 +1517,12 @@ public class AlterTableDropPartitionTest extends AbstractCairoTest {
                         ") timestamp (timestamp)" +
                         " partition by " + partitionBy
         );
+    }
+
+    private void createFourDays(String tableName, String walMode) throws SqlException {
+        execute("CREATE TABLE " + tableName + " (v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY " + walMode);
+        execute("INSERT INTO " + tableName + " VALUES (1, '2020-01-01'), (2, '2020-01-02'), (3, '2020-01-03'), (4, '2020-01-04')");
+        drainWalQueue();
     }
 
     private void createXAndAssertException(String sql, int position, String message) throws Exception {
